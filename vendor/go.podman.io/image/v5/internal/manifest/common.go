@@ -15,7 +15,6 @@ const (
 	AllowedFieldHistory
 	AllowedFieldLayers
 	AllowedFieldManifests
-	AllowedFieldSignatures
 	AllowedFieldFirstUnusedBit // Keep this at the end!
 )
 
@@ -27,7 +26,8 @@ const (
 // identification/version, or other “magic numbers”) before calling this, to cleanly reject unambiguous
 // data that just isn’t what was expected, as opposed to actually ambiguous data.
 func ValidateUnambiguousManifestFormat(manifest []byte, expectedMIMEType string,
-	allowed AllowedManifestFields) error {
+	allowed AllowedManifestFields,
+) error {
 	if allowed >= AllowedFieldFirstUnusedBit {
 		return fmt.Errorf("internal error: invalid allowedManifestFields value %#v", allowed)
 	}
@@ -37,12 +37,11 @@ func ValidateUnambiguousManifestFormat(manifest []byte, expectedMIMEType string,
 	// (It is expected that as manifest formats are added or extended over time, more fields will be added
 	// here.)
 	detectedFields := struct {
-		Config     any `json:"config"`
-		FSLayers   any `json:"fsLayers"`
-		History    any `json:"history"`
-		Layers     any `json:"layers"`
-		Manifests  any `json:"manifests"`
-		Signatures any `json:"signatures"`
+		Config    any `json:"config"`
+		FSLayers  any `json:"fsLayers"`
+		History   any `json:"history"`
+		Layers    any `json:"layers"`
+		Manifests any `json:"manifests"`
 	}{}
 	if err := json.Unmarshal(manifest, &detectedFields); err != nil {
 		// The caller was supposed to already validate version numbers, so this should not happen;
@@ -65,9 +64,6 @@ func ValidateUnambiguousManifestFormat(manifest []byte, expectedMIMEType string,
 	}
 	if detectedFields.Manifests != nil && (allowed&AllowedFieldManifests) == 0 {
 		unexpected = append(unexpected, "manifests")
-	}
-	if detectedFields.Signatures != nil && (allowed&AllowedFieldSignatures) == 0 {
-		unexpected = append(unexpected, "signatures")
 	}
 	if len(unexpected) != 0 {
 		return fmt.Errorf(`rejecting ambiguous manifest, unexpected fields %#v in supposedly %s`,

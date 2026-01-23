@@ -8,12 +8,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// int32Mask selects the low 32 bits of a syscall argument. Seccomp compares
-// arguments as 64-bit values, but the kernel reads an int parameter from the
-// low 32 bits only, so a rule that denies a value of an int argument must
-// ignore the upper half or a caller can step around it by setting those bits.
-const int32Mask = 0xffffffff
-
 func arches() []Architecture {
 	return []Architecture{
 		{
@@ -58,10 +52,6 @@ func DefaultProfile() *Seccomp {
 			Names: []string{
 				"bdflush",
 				"cachestat",
-				"futex_requeue",
-				"futex_wait",
-				"futex_waitv",
-				"futex_wake",
 				"io_pgetevents",
 				"io_pgetevents_time64",
 				"kexec_file_load",
@@ -182,7 +172,11 @@ func DefaultProfile() *Seccomp {
 				"ftruncate",
 				"ftruncate64",
 				"futex",
+				"futex_requeue",
 				"futex_time64",
+				"futex_wait",
+				"futex_waitv",
+				"futex_wake",
 				"futimesat",
 				"get_mempolicy",
 				"get_robust_list",
@@ -622,6 +616,7 @@ func DefaultProfile() *Seccomp {
 			Names: []string{
 				"bpf",
 				"lookup_dcookie",
+				"perf_event_open",
 				"quotactl",
 				"quotactl_fd",
 				"setdomainname",
@@ -637,7 +632,6 @@ func DefaultProfile() *Seccomp {
 		{
 			Names: []string{
 				"lookup_dcookie",
-				"perf_event_open",
 				"quotactl",
 				"quotactl_fd",
 				"setdomainname",
@@ -831,10 +825,9 @@ func DefaultProfile() *Seccomp {
 			ErrnoRet: &eperm,
 			Args: []*Arg{
 				{
-					Index:    0,
-					Value:    int32Mask,
-					ValueTwo: unix.AF_VSOCK,
-					Op:       OpMaskedEqual,
+					Index: 0,
+					Value: unix.AF_VSOCK,
+					Op:    OpEqualTo,
 				},
 			},
 		},
@@ -847,16 +840,14 @@ func DefaultProfile() *Seccomp {
 			ErrnoRet: &einval,
 			Args: []*Arg{
 				{
-					Index:    0,
-					Value:    int32Mask,
-					ValueTwo: unix.AF_NETLINK,
-					Op:       OpMaskedEqual,
+					Index: 0,
+					Value: unix.AF_NETLINK,
+					Op:    OpEqualTo,
 				},
 				{
-					Index:    2,
-					Value:    int32Mask,
-					ValueTwo: unix.NETLINK_AUDIT,
-					Op:       OpMaskedEqual,
+					Index: 2,
+					Value: unix.NETLINK_AUDIT,
+					Op:    OpEqualTo,
 				},
 			},
 			Excludes: Filter{
@@ -947,7 +938,7 @@ func DefaultProfile() *Seccomp {
 			ErrnoRet: &eperm,
 			Args:     []*Arg{},
 			Excludes: Filter{
-				Caps: []string{"CAP_SYS_ADMIN", "CAP_BPF"},
+				Caps: []string{"CAP_SYS_ADMIN", "CAP_PERFMON"},
 			},
 		},
 		{
