@@ -235,6 +235,7 @@ func CommonBuildOptionsFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get container config: %w", err)
 	}
+	securityOpts = addSeccompFromConfig(securityOpts, defConfig.Containers.SeccompProfile)
 	if defConfig.Containers.EnableLabeledUsers {
 		defSecurityOpts, err := currentLabelOpts()
 		if err != nil {
@@ -247,6 +248,21 @@ func CommonBuildOptionsFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name 
 		return nil, err
 	}
 	return commonOpts, nil
+}
+
+// addSeccompFromConfig appends seccompProfile as a seccomp security option
+// when seccompProfile is non-default and securityOpts does not already contain
+// a seccomp option.
+func addSeccompFromConfig(securityOpts []string, seccompProfile string) []string {
+	if seccompProfile == "" || seccompProfile == SeccompDefaultPath {
+		return securityOpts
+	}
+	for _, opt := range securityOpts {
+		if strings.HasPrefix(opt, "seccomp=") {
+			return securityOpts
+		}
+	}
+	return append(securityOpts, "seccomp="+seccompProfile)
 }
 
 // GetAdditionalBuildContext consumes a raw string and returns a parsed
@@ -309,6 +325,9 @@ func parseSecurityOpts(securityOpts []string, commonOpts *define.CommonBuildOpti
 		case "apparmor":
 			commonOpts.ApparmorProfile = con[1]
 		case "seccomp":
+			if !supportsSeccomp && con[1] != "unconfined" {
+				return fmt.Errorf("seccomp profile %q requested, but seccomp support is not enabled in this build", con[1])
+			}
 			commonOpts.SeccompProfilePath = con[1]
 		case "mask":
 			commonOpts.Masks = append(commonOpts.Masks, strings.Split(con[1], ":")...)
@@ -327,7 +346,7 @@ func parseSecurityOpts(securityOpts []string, commonOpts *define.CommonBuildOpti
 		}
 	}
 
-	if commonOpts.SeccompProfilePath == "" {
+	if supportsSeccomp && commonOpts.SeccompProfilePath == "" {
 		if err := fileutils.Exists(SeccompOverridePath); err == nil {
 			commonOpts.SeccompProfilePath = SeccompOverridePath
 		} else {
@@ -479,6 +498,10 @@ func SystemContextFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name strin
 	if err == nil && findFlagFunc("short-name-alias-conf").Changed {
 		ctx.UserShortNameAliasConfPath = shortNameAliasConf
 	}
+	blobInfoCacheDir, err := flags.GetString("blob-info-cache-dir")
+	if err == nil && findFlagFunc("blob-info-cache-dir").Changed {
+		ctx.BlobInfoCacheDir = blobInfoCacheDir
+	}
 	ctx.DockerRegistryUserAgent = fmt.Sprintf("Buildah/%s", define.Version)
 	if findFlagFunc("os") != nil && findFlagFunc("os").Changed {
 		var os string
@@ -528,19 +551,7 @@ func SystemContextFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name strin
 
 // pullPolicyWithFlags parses a string value of a pull policy, evaluating it in
 // combination with "always" and "never" boolean flags.
-// Allow for:
-// * --pull
-// * --pull=""
-// * --pull=true
-// * --pull=false
-// * --pull=never
-// * --pull=always
-// * --pull=ifmissing
-// * --pull=missing
-// * --pull=notpresent
-// * --pull=newer
-// * --pull=ifnewer
-// and --pull-always and --pull-never as boolean flags.
+// Policy names and aliases are defined in define.PolicyMap.
 func pullPolicyWithFlags(policySpec string, always, never bool) (define.PullPolicy, error) {
 	if always {
 		return define.PullAlways, nil
@@ -548,18 +559,11 @@ func pullPolicyWithFlags(policySpec string, always, never bool) (define.PullPoli
 	if never {
 		return define.PullNever, nil
 	}
-	policy := strings.ToLower(policySpec)
-	switch policy {
-	case "missing", "ifmissing", "notpresent":
-		return define.PullIfMissing, nil
-	case "true", "always":
-		return define.PullAlways, nil
-	case "false", "never":
-		return define.PullNever, nil
-	case "ifnewer", "newer":
-		return define.PullIfNewer, nil
+	policy, ok := define.PolicyMap[strings.ToLower(policySpec)]
+	if !ok {
+		return 0, fmt.Errorf("unrecognized pull policy %q", policySpec)
 	}
-	return 0, fmt.Errorf("unrecognized pull policy %q", policySpec)
+	return policy, nil
 }
 
 // PullPolicyFromOptions returns a PullPolicy that reflects the combination of
@@ -847,7 +851,7 @@ func GetConfidentialWorkloadOptions(arg string) (define.ConfidentialWorkloadOpti
 		case strings.HasPrefix(option, "memory="):
 			options.Memory, err = strconv.Atoi(strings.TrimPrefix(option, "memory="))
 			if err != nil {
-				return options, fmt.Errorf("parsing memory= value %q: %w", strings.TrimPrefix(option, "memorys"), err)
+				return options, fmt.Errorf("parsing memory= value %q: %w", strings.TrimPrefix(option, "memory="), err)
 			}
 		case option == "ignore_attestation_errors", option == "ignore-attestation-errors":
 			options.IgnoreAttestationErrors = true

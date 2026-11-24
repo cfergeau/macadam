@@ -47,10 +47,7 @@ func (r *ConmonOCIRuntime) ExecContainer(c *Container, sessionID string, options
 		attachStdin = streams.AttachInput
 	}
 
-	var ociLog string
-	if logrus.GetLevel() != logrus.DebugLevel && r.supportsJSON {
-		ociLog = c.execOCILog(sessionID)
-	}
+	ociLog := c.execOCILog(sessionID)
 
 	execCmd, pipes, err := r.startExec(c, sessionID, options, attachStdin, ociLog)
 	if err != nil {
@@ -115,10 +112,7 @@ func (r *ConmonOCIRuntime) ExecContainerHTTP(ctr *Container, sessionID string, o
 		attachStdin = streams.Stdin
 	}
 
-	var ociLog string
-	if logrus.GetLevel() != logrus.DebugLevel && r.supportsJSON {
-		ociLog = ctr.execOCILog(sessionID)
-	}
+	ociLog := ctr.execOCILog(sessionID)
 
 	execCmd, pipes, err := r.startExec(ctr, sessionID, options, attachStdin, ociLog)
 	if err != nil {
@@ -163,10 +157,7 @@ func (r *ConmonOCIRuntime) ExecContainerDetached(ctr *Container, sessionID strin
 		return -1, fmt.Errorf("must provide exec options to ExecContainerHTTP: %w", define.ErrInvalidArg)
 	}
 
-	var ociLog string
-	if logrus.GetLevel() != logrus.DebugLevel && r.supportsJSON {
-		ociLog = ctr.execOCILog(sessionID)
-	}
+	ociLog := ctr.execOCILog(sessionID)
 
 	execCmd, pipes, err := r.startExec(ctr, sessionID, options, stdin, ociLog)
 	if err != nil {
@@ -242,7 +233,7 @@ func (r *ConmonOCIRuntime) ExecStopContainer(ctr *Container, sessionID string, t
 		// Use SIGTERM by default, then SIGSTOP after timeout.
 		logrus.Debugf("Killing exec session %s (PID %d) of container %s with SIGTERM", sessionID, pid, ctr.ID())
 		if err := pidHandle.Kill(unix.SIGTERM); err != nil {
-			if err == unix.ESRCH {
+			if errors.Is(err, unix.ESRCH) {
 				return nil
 			}
 			return fmt.Errorf("killing container %s exec session %s PID %d with SIGTERM: %w", ctr.ID(), sessionID, pid, err)
@@ -260,7 +251,7 @@ func (r *ConmonOCIRuntime) ExecStopContainer(ctr *Container, sessionID string, t
 	// SIGTERM did not work. On to SIGKILL.
 	logrus.Debugf("Killing exec session %s (PID %d) of container %s with SIGKILL", sessionID, pid, ctr.ID())
 	if err := pidHandle.Kill(unix.SIGKILL); err != nil {
-		if err == unix.ESRCH {
+		if errors.Is(err, unix.ESRCH) {
 			return nil
 		}
 		return fmt.Errorf("killing container %s exec session %s PID %d with SIGKILL: %w", ctr.ID(), sessionID, pid, err)
@@ -704,6 +695,16 @@ func (c *Container) prepareProcessExec(options *ExecOptions, env []string, sessi
 	pspec.Terminal = false
 	if options.Terminal {
 		pspec.Terminal = true
+		// Size the exec PTY at creation so the process reads the correct
+		// window size immediately. Without this the PTY starts at 0x0 and is
+		// only corrected by an asynchronous resize, which can arrive after a
+		// one-shot process has already read its size.
+		if options.ConsoleSize != nil {
+			pspec.ConsoleSize = &spec.Box{
+				Height: uint(options.ConsoleSize.Height),
+				Width:  uint(options.ConsoleSize.Width),
+			}
+		}
 	}
 	if len(env) > 0 {
 		pspec.Env = append(pspec.Env, env...)

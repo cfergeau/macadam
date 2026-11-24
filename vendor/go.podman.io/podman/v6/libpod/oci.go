@@ -164,6 +164,10 @@ type OCIRuntime interface { //nolint:interfacebloat
 	// RuntimeInfo returns verbose information about the runtime.
 	RuntimeInfo() (*define.ConmonInfo, *define.OCIRuntimeInfo, error)
 
+	// RuntimeFeatures returns the raw output of the runtime's "features"
+	// command. It returns an empty string if not supported.
+	RuntimeFeatures() string
+
 	// UpdateContainer updates the given container's cgroup configuration.
 	UpdateContainer(ctr *Container, res *specs.LinuxResources) error
 }
@@ -201,6 +205,9 @@ type ExecOptions struct {
 	Env map[string]string
 	// Terminal is whether to create a new TTY for the exec session.
 	Terminal bool
+	// ConsoleSize is an optional initial size for the exec session's TTY,
+	// applied at creation when Terminal is true.
+	ConsoleSize *resize.TerminalSize
 	// Cwd is the working directory for the executed command. If unset, the
 	// working directory of the container will be used.
 	Cwd string

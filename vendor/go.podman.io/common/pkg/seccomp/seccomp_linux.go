@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -56,17 +57,6 @@ var nativeToSeccomp = map[string]Arch{
 	"s390x":       ArchS390X,
 }
 
-// inSlice tests whether a string is contained in a slice of strings or not.
-// Comparison is case sensitive.
-func inSlice(slice []string, s string) bool {
-	for _, ss := range slice {
-		if s == ss {
-			return true
-		}
-	}
-	return false
-}
-
 func getArchitectures(config *Seccomp, newConfig *specs.LinuxSeccomp) error {
 	if len(config.Architectures) != 0 && len(config.ArchMap) != 0 {
 		return errors.New("'architectures' and 'archMap' were specified in the seccomp profile, use either 'architectures' or 'archMap'")
@@ -87,8 +77,7 @@ func getErrno(errno string, def *uint) (*uint, error) {
 	}
 	v, err := strconv.ParseUint(errno, 10, 32)
 	if err == nil {
-		v2 := uint(v)
-		return &v2, nil
+		return new(uint(v)), nil
 	}
 
 	v2, found := errnoArch[errno]
@@ -153,25 +142,25 @@ Loop:
 	// Loop through all syscall blocks and convert them to libcontainer format after filtering them
 	for _, call := range config.Syscalls {
 		if len(call.Excludes.Arches) > 0 {
-			if inSlice(call.Excludes.Arches, arch) {
+			if slices.Contains(call.Excludes.Arches, arch) {
 				continue Loop
 			}
 		}
 		if len(call.Excludes.Caps) > 0 {
 			for _, c := range call.Excludes.Caps {
-				if rs != nil && rs.Process != nil && rs.Process.Capabilities != nil && inSlice(rs.Process.Capabilities.Bounding, c) {
+				if rs != nil && rs.Process != nil && rs.Process.Capabilities != nil && slices.Contains(rs.Process.Capabilities.Bounding, c) {
 					continue Loop
 				}
 			}
 		}
 		if len(call.Includes.Arches) > 0 {
-			if !inSlice(call.Includes.Arches, arch) {
+			if !slices.Contains(call.Includes.Arches, arch) {
 				continue Loop
 			}
 		}
 		if len(call.Includes.Caps) > 0 {
 			for _, c := range call.Includes.Caps {
-				if rs != nil && rs.Process != nil && rs.Process.Capabilities != nil && !inSlice(rs.Process.Capabilities.Bounding, c) {
+				if rs != nil && rs.Process != nil && rs.Process.Capabilities != nil && !slices.Contains(rs.Process.Capabilities.Bounding, c) {
 					continue Loop
 				}
 			}

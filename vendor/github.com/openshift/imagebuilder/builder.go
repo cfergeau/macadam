@@ -33,6 +33,10 @@ type Copy struct {
 	// If set, the owner:group for the destination.  This value is passed
 	// to the executor for handling.
 	Chown string
+	// If set, an octal mode (0 through 07777) or chmod(1) symbolic mode
+	// clauses for the destination. This value is passed to the executor for
+	// handling: symbolic clauses (including the conditional X) are resolved
+	// against each copied file's current mode there.
 	Chmod string
 	// If set, a checksum which the source must match, or be rejected.
 	Checksum string
@@ -55,6 +59,12 @@ type Copy struct {
 	// of a directory tree being copied, or the "pivot point", a location
 	// in the source path marked by a path component named ".".
 	Excludes []string
+	// If set, overrides the default archive-extraction behavior when
+	// Download is true: true forces extraction, false forces a plain
+	// copy. If unset, local archives are extracted and remote ones
+	// aren't. Has no meaning when Download is false, since COPY does
+	// not accept this flag.
+	Unpack *bool
 }
 
 // File defines if any additional file needs to be created

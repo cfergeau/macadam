@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -83,7 +84,7 @@ func (ic *ContainerEngine) SystemPrune(ctx context.Context, options entities.Sys
 	for k, v := range options.Filters {
 		filters = append(filters, fmt.Sprintf("%s=%s", k, v[0]))
 	}
-	reclaimedSpace := (uint64)(0)
+	reclaimedSpace := uint64(0)
 
 	// Prune Build Containers
 	if options.Build {
@@ -113,7 +114,7 @@ func (ic *ContainerEngine) SystemPrune(ctx context.Context, options entities.Sys
 
 		// Remove all unused containers.
 		containerPruneOptions := entities.ContainerPruneOptions{}
-		containerPruneOptions.Filters = (url.Values)(options.Filters)
+		containerPruneOptions.Filters = url.Values(options.Filters)
 
 		containerPruneReports, err := ic.ContainerPrune(ctx, containerPruneOptions)
 		if err != nil {
@@ -159,7 +160,7 @@ func (ic *ContainerEngine) SystemPrune(ctx context.Context, options entities.Sys
 		// Remove unused volume data.
 		if options.Volume {
 			volumePruneOptions := entities.VolumePruneOptions{}
-			volumePruneOptions.Filters = (url.Values)(options.Filters)
+			volumePruneOptions.Filters = url.Values(options.Filters)
 
 			if len(volumePruneOptions.Filters) == 0 {
 				volumePruneOptions.Filters.Set("all", "true")
@@ -271,6 +272,12 @@ func (ic *ContainerEngine) SystemDf(ctx context.Context, _ entities.SystemDfOpti
 		}
 		volSize, err := directory.Size(mountPoint)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// volume is not locked here, if the directory is missing
+				// all of the sudden we must assume the volume was removed
+				// in parallel and ignore it like in the case below
+				continue
+			}
 			return nil, err
 		}
 		inUse, err := v.VolumeInUse()

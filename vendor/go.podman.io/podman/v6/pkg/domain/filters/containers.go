@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"go.podman.io/common/pkg/filters"
 	"go.podman.io/common/pkg/util"
 	"go.podman.io/podman/v6/libpod"
@@ -17,6 +18,34 @@ import (
 	"go.podman.io/podman/v6/pkg/domain/entities/types"
 	"go.podman.io/storage"
 )
+
+// validateStatusFilterValues checks if the given filter values are valid container statuses.
+func validateStatusFilterValues(filterValues []string) error {
+	for _, filterValue := range filterValues {
+		if _, err := define.StringToContainerStatus(filterValue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// matchStatusFilter checks if the given container state matches the filter values, considering negation.
+func matchStatusFilter(state string, filterValues []string, negate bool) bool {
+	if state == define.ContainerStateStopped.String() {
+		state = "exited"
+	}
+	matched := false
+	for _, filterValue := range filterValues {
+		if filterValue == "stopped" {
+			filterValue = "exited"
+		}
+		if state == filterValue {
+			matched = true
+			break
+		}
+	}
+	return matched != negate
+}
 
 // GenerateContainerFilterFuncs return ContainerFilter functions based of filter.
 func GenerateContainerFilterFuncs(filter string, filterValues []string, r *libpod.Runtime) (func(container *libpod.Container) bool, error) {
@@ -56,7 +85,7 @@ func GenerateContainerFilterFuncs(filter string, filterValues []string, r *libpo
 		for _, exitCode := range filterValues {
 			ec, err := strconv.ParseInt(exitCode, 10, 32)
 			if err != nil {
-				return nil, fmt.Errorf("exited code out of range %q: %w", ec, err)
+				return nil, fmt.Errorf("exited code invalid: %w", err)
 			}
 			exitCodes = append(exitCodes, int32(ec))
 		}
@@ -69,30 +98,17 @@ func GenerateContainerFilterFuncs(filter string, filterValues []string, r *libpo
 			}
 			return false
 		}, nil
-	case "status":
-		for _, filterValue := range filterValues {
-			if _, err := define.StringToContainerStatus(filterValue); err != nil {
-				return nil, err
-			}
+	case "status", "status!":
+		if err := validateStatusFilterValues(filterValues); err != nil {
+			return nil, err
 		}
+		negate := filter == "status!"
 		return func(c *libpod.Container) bool {
 			status, err := c.State()
 			if err != nil {
 				return false
 			}
-			state := status.String()
-			if status == define.ContainerStateStopped {
-				state = "exited"
-			}
-			for _, filterValue := range filterValues {
-				if filterValue == "stopped" {
-					filterValue = "exited"
-				}
-				if state == filterValue {
-					return true
-				}
-			}
-			return false
+			return matchStatusFilter(status.String(), filterValues, negate)
 		}, nil
 	case "ancestor":
 		// This needs to refine to match docker
@@ -180,6 +196,7 @@ func GenerateContainerFilterFuncs(filter string, filterValues []string, r *libpo
 		return func(c *libpod.Container) bool {
 			hcStatus, err := c.HealthCheckStatus()
 			if err != nil {
+				logrus.Warnf("Healthcheck status for %s can't be determined, status won't be matched: %v", c.ID(), err)
 				return false
 			}
 			return slices.Contains(filterValues, hcStatus)
@@ -452,33 +469,20 @@ func GenerateExternalContainerFilterFuncs(filter string, filterValues []string, 
 			}
 			return false
 		}, nil
-	case "status":
-		for _, filterValue := range filterValues {
-			if _, err := define.StringToContainerStatus(filterValue); err != nil {
-				return nil, err
-			}
+	case "status", "status!":
+		if err := validateStatusFilterValues(filterValues); err != nil {
+			return nil, err
 		}
+		negate := filter == "status!"
 		return func(listContainer *types.ListContainer) bool {
-			state := listContainer.State
-			if state == define.ContainerStateStopped.String() {
-				state = "exited"
-			}
-			for _, filterValue := range filterValues {
-				if filterValue == "stopped" {
-					filterValue = "exited"
-				}
-				if state == filterValue {
-					return true
-				}
-			}
-			return false
+			return matchStatusFilter(listContainer.State, filterValues, negate)
 		}, nil
 	case "exited":
 		var exitCodes []int32
 		for _, exitCode := range filterValues {
 			ec, err := strconv.ParseInt(exitCode, 10, 32)
 			if err != nil {
-				return nil, fmt.Errorf("exited code out of range %q: %w", ec, err)
+				return nil, fmt.Errorf("exited code invalid: %w", err)
 			}
 			exitCodes = append(exitCodes, int32(ec))
 		}

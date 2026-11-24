@@ -267,7 +267,7 @@ func checkAndRecordOverlaySupport(home, runhome string) (bool, error) {
 			}
 			err = fmt.Errorf("kernel does not support overlay fs: %w", err)
 			if err2 := cachedFeatureRecord(runhome, feature, false, err.Error()); err2 != nil {
-				return false, fmt.Errorf("recording overlay not being supported (%v): %w", err, err2)
+				return false, fmt.Errorf("recording overlay not being supported (%v): %w", err, err2) //nolint:errorlint // keep both errors on one line
 			}
 			return false, err
 		}
@@ -317,6 +317,16 @@ func isNetworkFileSystem(fsMagic graphdriver.FsMagic) bool {
 		return true
 	}
 	return false
+}
+
+// isIdmapNetworkFileSystem checks if the specified file system is a network
+// file system with idmapped mounts support.
+func isIdmapNetworkFileSystem(fsMagic graphdriver.FsMagic) bool {
+	return fsMagic == graphdriver.FsMagicLUSTRE
+}
+
+func isNonIdmapNetworkFileSystem(fsMagic graphdriver.FsMagic) bool {
+	return isNetworkFileSystem(fsMagic) && !isIdmapNetworkFileSystem(fsMagic)
 }
 
 // Init returns the a native diff driver for overlay filesystem.
@@ -390,7 +400,7 @@ func Init(home string, options graphdriver.Options) (graphdriver.Driver, error) 
 		case graphdriver.FsMagicAufs, graphdriver.FsMagicOverlay, graphdriver.FsMagicEcryptfs:
 			return nil, fmt.Errorf("'overlay' is not supported over %s, a mount_program is required: %w", backingFs, graphdriver.ErrIncompatibleFS)
 		}
-		if unshare.IsRootless() && isNetworkFileSystem(fsMagic) {
+		if unshare.IsRootless() && isNonIdmapNetworkFileSystem(fsMagic) {
 			return nil, fmt.Errorf("a network file system with user namespaces is not supported.  Please use a mount_program: %w", graphdriver.ErrIncompatibleFS)
 		}
 	}
@@ -698,7 +708,7 @@ func SupportsNativeOverlay(home, runhome string) (bool, error) {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, err
 		}
-		if err := os.WriteFile(getMountProgramFlagFile(home), []byte(fmt.Sprintf("%t", needsMountProgram)), 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(getMountProgramFlagFile(home), fmt.Appendf(nil, "%t", needsMountProgram), 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, err
 		}
 		if needsMountProgram {
@@ -794,7 +804,7 @@ func supportsOverlay(home string, rootIDPair idtools.IDPair) (supportsDType bool
 			if err == nil {
 				if err = os.RemoveAll(mergedSubdir); err != nil {
 					logrus.StandardLogger().Logf(logLevel, "overlay: removing an item from the merged directory failed: %v", err)
-					return supportsDType, fmt.Errorf("kernel returned %v when we tried to delete an item in the merged directory: %w", err, graphdriver.ErrNotSupported)
+					return supportsDType, fmt.Errorf("kernel returned %v when we tried to delete an item in the merged directory: %w", err, graphdriver.ErrNotSupported) //nolint:errorlint // keep both errors on one line
 				}
 				logrus.Debugf("overlay: test mount with multiple lowers succeeded")
 				return supportsDType, nil
@@ -1504,7 +1514,7 @@ func (d *Driver) get(id string, disableShifting bool, options graphdriver.MountO
 
 	readWrite := !inAdditionalStore
 
-	if !d.SupportsShifting(options.UidMaps, options.GidMaps) || options.DisableShifting {
+	if !d.SupportsShifting(options.UidMaps, options.GidMaps) {
 		disableShifting = true
 	}
 
@@ -2242,7 +2252,8 @@ func (d *Driver) ApplyDiffWithDiffer(options *graphdriver.ApplyDiffWithDifferOpt
 	logrus.Debugf("Applying differ in %s", applyDir)
 
 	differOptions := graphdriver.DifferOptions{
-		Format: graphdriver.DifferOutputFormatDir,
+		Format:           graphdriver.DifferOutputFormatDir,
+		StagingDirectory: layerDir,
 	}
 	if d.usingComposefs {
 		differOptions.Format = graphdriver.DifferOutputFormatFlat
@@ -2341,7 +2352,7 @@ func (d *Driver) StartStagingDiffToApply(parent string, options graphdriver.Appl
 		// If we have a ENOENT it means the parent was removed which can happen as we are unlocked here.
 		// In this case also wrap ErrLayerUnknown which some callers can handle to retry after recreating the parent.
 		if errors.Is(err, fs.ErrNotExist) {
-			err = fmt.Errorf("parent layer %q: %w: %w", parent, graphdriver.ErrLayerUnknown, err)
+			err = fmt.Errorf("parent layer %q: %w: %w", parent, graphdriver.ErrLayerUnknown, err) //nolint:errorlint // keep both errors on one line
 		}
 		return t.Cleanup, nil, -1, err
 	}

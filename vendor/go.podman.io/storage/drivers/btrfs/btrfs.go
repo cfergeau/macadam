@@ -530,7 +530,7 @@ func (d *Driver) create(id, parent string, opts *graphdriver.CreateOpts, readOnl
 		if err := os.MkdirAll(quotas, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(path.Join(quotas, id), []byte(fmt.Sprint(quota.size)), 0o644); err != nil {
+		if err := os.WriteFile(path.Join(quotas, id), []byte(strconv.FormatUint(quota.size, 10)), 0o644); err != nil {
 			return err
 		}
 	}
@@ -630,7 +630,7 @@ func (d *Driver) Remove(id string) error {
 		}
 		// If quota is not enabled, fallback to rmdir syscall to delete subvolumes.
 		// This would allow unprivileged user to delete their owned subvolumes
-		// in kernel >= 4.18 without user_subvol_rm_alowed mount option.
+		// in kernel >= 4.18 without user_subvol_rm_allowed mount option.
 	}
 	if err := system.EnsureRemoveAll(dir); err != nil {
 		return err

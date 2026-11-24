@@ -183,6 +183,12 @@ type ImagePushOptions struct {
 	// CompressionFormat is used exclusively, and blobs of other compression
 	// algorithms are not reused.
 	ForceCompressionFormat bool
+	// OS to use for platform selection when pushing a manifest list.
+	OS string
+	// Arch to use for platform selection when pushing a manifest list.
+	Arch string
+	// Variant to use for platform selection when pushing a manifest list.
+	Variant string
 }
 
 // ImagePushReport is the response from pushing an image.
@@ -219,6 +225,10 @@ type ImageSearchOptions struct {
 	// ListTags search the available tags of the repository
 	ListTags bool
 }
+
+// ImageSearchTrue is the string representation of true for
+// the Official and Automated fields in ImageSearchReport.
+const ImageSearchTrue = entitiesTypes.ImageSearchTrue
 
 // ImageSearchReport is the response from searching images.
 type ImageSearchReport = entitiesTypes.ImageSearchReport

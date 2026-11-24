@@ -28,6 +28,7 @@ import (
 	"go.podman.io/buildah/define"
 	buildahdocker "go.podman.io/buildah/docker"
 	"go.podman.io/buildah/internal"
+	"go.podman.io/buildah/internal/httpclient"
 	"go.podman.io/buildah/internal/metadata"
 	"go.podman.io/buildah/internal/output"
 	"go.podman.io/buildah/internal/sanitize"
@@ -37,6 +38,7 @@ import (
 	"go.podman.io/buildah/pkg/parse"
 	"go.podman.io/buildah/pkg/rusage"
 	"go.podman.io/buildah/pkg/sourcepolicy"
+	tmpdirpkg "go.podman.io/buildah/pkg/tmpdir"
 	"go.podman.io/buildah/util"
 	config "go.podman.io/common/pkg/config"
 	cp "go.podman.io/image/v5/copy"
@@ -64,7 +66,7 @@ import (
 // If we're naming the result of the build, only the last stage will apply that
 // name to the image that it produces.
 type stageExecutor struct {
-	ctx                   context.Context
+	ctx                   context.Context // we need _some_ way to get this into our Copy() and Run() methods
 	systemContext         *types.SystemContext
 	executor              *executor
 	log                   func(format string, args ...any)
@@ -101,11 +103,16 @@ type stageExecutor struct {
 // made within the directory are ultimately discarded.
 func (s *stageExecutor) Preserve(path string) error {
 	logrus.Debugf("PRESERVE %q in %q (already preserving %v)", path, s.builder.ContainerID, s.volumes)
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
 
 	// Try and resolve the symlink (if one exists)
 	// Set archivedPath and path based on whether a symlink is found or not
 	var archivedPath string
-	if evaluated, err := copier.Eval(s.mountPoint, filepath.Join(s.mountPoint, path), copier.EvalOptions{}); err == nil {
+	if evaluated, err := copier.EvalContext(s.ctx, s.mountPoint, filepath.Join(s.mountPoint, path), copier.EvalOptions{}); err == nil {
 		symLink, err := filepath.Rel(s.mountPoint, evaluated)
 		if err != nil {
 			return fmt.Errorf("making evaluated path %q relative to %q: %w", evaluated, s.mountPoint, err)
@@ -129,7 +136,7 @@ func (s *stageExecutor) Preserve(path string) error {
 		// invalidate such cached copy.
 		logrus.Debugf("have to create volume %q", path)
 		createdDirPerms := createdDirPerms
-		if err := copier.Mkdir(s.mountPoint, archivedPath, copier.MkdirOptions{ChmodNew: &createdDirPerms}); err != nil {
+		if err := copier.MkdirContext(s.ctx, s.mountPoint, archivedPath, copier.MkdirOptions{ChmodNew: &createdDirPerms}); err != nil {
 			return fmt.Errorf("ensuring volume path exists: %w", err)
 		}
 		if err := s.volumeCacheInvalidate(path); err != nil {
@@ -278,7 +285,7 @@ func (s *stageExecutor) volumeCacheSaveVFS() (mounts []specs.Mount, err error) {
 // Restore the contents of each of the executor's list of volumes.
 func (s *stageExecutor) volumeCacheRestoreVFS() (err error) {
 	for cachedPath, cacheFile := range s.volumeCache {
-		archivedPath, err := copier.Eval(s.mountPoint, filepath.Join(s.mountPoint, cachedPath), copier.EvalOptions{})
+		archivedPath, err := copier.EvalContext(s.ctx, s.mountPoint, filepath.Join(s.mountPoint, cachedPath), copier.EvalOptions{})
 		if err != nil {
 			return fmt.Errorf("evaluating volume path: %w", err)
 		}
@@ -288,7 +295,7 @@ func (s *stageExecutor) volumeCacheRestoreVFS() (err error) {
 			return fmt.Errorf("restoring contents of volume %q: %w", archivedPath, err)
 		}
 		defer cache.Close()
-		if err := copier.Remove(s.mountPoint, archivedPath, copier.RemoveOptions{All: true}); err != nil {
+		if err := copier.RemoveContext(s.ctx, s.mountPoint, archivedPath, copier.RemoveOptions{All: true}); err != nil {
 			return err
 		}
 		err = chrootarchive.Untar(cache, archivedPath, nil)
@@ -361,8 +368,7 @@ func joinExcludePatternWithCopySource(srcNorm, excl string) string {
 	if srcNorm == "." {
 		return excl
 	}
-	if strings.HasPrefix(excl, "!") {
-		rest := strings.TrimPrefix(excl, "!")
+	if rest, ok := strings.CutPrefix(excl, "!"); ok {
 		if rest == "" {
 			return excl
 		}
@@ -374,11 +380,13 @@ func joinExcludePatternWithCopySource(srcNorm, excl string) string {
 // Copy copies data into the working tree.  The "Download" field is how
 // imagebuilder tells us the instruction was "ADD" and not "COPY".
 func (s *stageExecutor) Copy(excludes []string, copies ...imagebuilder.Copy) error {
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
 	for _, cp := range copies {
-		if cp.KeepGitDir {
-			if cp.Download {
-				return errors.New("ADD --keep-git-dir is not supported")
-			}
+		if cp.KeepGitDir && !cp.Download {
 			return errors.New("COPY --keep-git-dir is not supported")
 		}
 		if cp.Link && s.executor.layers {
@@ -402,6 +410,13 @@ func (s *stageExecutor) Copy(excludes []string, copies ...imagebuilder.Copy) err
 }
 
 func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Copy) error {
+	urlOptions := &httpclient.URLOptions{
+		// These next two fields are set based on command line flags
+		// with more generic-sounding names.
+		CertPath:              s.systemContext.DockerCertPath,
+		InsecureSkipTLSVerify: s.systemContext.DockerInsecureSkipTLSVerify,
+		Proxy:                 s.executor.proxy,
+	}
 	copiesExtend := []imagebuilder.Copy{}
 	for _, copy := range copies {
 		if err := s.volumeCacheInvalidate(copy.Dest); err != nil {
@@ -418,7 +433,7 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 		preserveOwnership := false
 		contextDir := s.executor.contextDir
 		// If we are copying files via heredoc syntax, then
-		// its time to create these temporary files on host
+		// it's time to create these temporary files on host
 		// and copy these to container
 		if len(copy.Files) > 0 {
 			// If we are copying files from heredoc syntax, there
@@ -478,13 +493,13 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 		}
 
 		if copy.From != "" && len(copy.Files) == 0 {
-			// If from has an argument within it, resolve it to its
-			// value.  Otherwise just return the value found.
+			// If "from" has an argument within it, resolve it to
+			// its value.  Otherwise just return the value found.
 			from, fromErr := imagebuilder.ProcessWord(copy.From, s.stage.Builder.Arguments())
 			if fromErr != nil {
 				return fmt.Errorf("unable to resolve argument %q: %w", copy.From, fromErr)
 			}
-			var additionalBuildContext *define.AdditionalBuildContext
+			var additionalBuildContext *additionalBuildContext
 			if foundContext, ok := s.executor.additionalBuildContexts[from]; ok {
 				additionalBuildContext = foundContext
 			} else {
@@ -512,18 +527,14 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 							// additional context contains a tar file
 							// so download and explode tar to buildah
 							// temp and point context to that.
-							// TODO: the returned path is never cleaned up, leaking disk space.
-							path, subdir, err := define.TempDirForURL(tmpdir.GetTempDir(), internal.BuildahExternalArtifactsDir, additionalBuildContext.Value)
+							path, subdir, err := tmpdirpkg.ForURL(s.ctx, tmpdir.GetTempDir(), internal.BuildahExternalArtifactsDir, additionalBuildContext.Value, urlOptions)
 							if err != nil {
 								return fmt.Errorf("unable to download context from external source %q: %w", additionalBuildContext.Value, err)
 							}
-							// point context dir to the extracted path
-							contextDir = filepath.Join(path, subdir)
-							// populate cache for next RUN step
-							additionalBuildContext.DownloadedCache = contextDir
-						} else {
-							contextDir = additionalBuildContext.DownloadedCache
+							additionalBuildContext.downloadedTempDir = path
+							additionalBuildContext.DownloadedCache = filepath.Join(path, subdir)
 						}
+						contextDir = additionalBuildContext.DownloadedCache
 					} else {
 						// This points to a path on the filesystem
 						// Check to see if there's a .containerignore
@@ -543,9 +554,9 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 				if isStage, err := s.executor.waitForStage(s.ctx, from, s.stages[:s.index]); isStage && err != nil {
 					return err
 				}
-				if other, ok := s.executor.stages[from]; ok && other.index < s.index {
-					contextDir = other.mountPoint
-					idMappingOptions = &other.builder.IDMappingOptions
+				if otherStageIndex, otherStage := s.executor.stageIndex(from, s.stages[:s.index]); otherStageIndex != -1 {
+					contextDir = otherStage.mountPoint
+					idMappingOptions = &otherStage.builder.IDMappingOptions
 				} else if builder, ok := s.executor.containerMap[copy.From]; ok {
 					contextDir = builder.MountPoint
 					idMappingOptions = &builder.IDMappingOptions
@@ -627,6 +638,7 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 			Parents:               copy.Parents,
 			Link:                  s.hasLink,
 			BuildMetadata:         labelsAndAnnotations,
+			Proxy:                 s.executor.proxy,
 		}
 		if len(copy.Files) > 0 {
 			// If we are copying heredoc files, we need to temporary place
@@ -639,7 +651,7 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 		}
 
 		if len(nonGitSources) > 0 {
-			if err := s.builder.Add(copy.Dest, copy.Download, options, nonGitSources...); err != nil {
+			if err := s.builder.AddContext(s.ctx, copy.Dest, copy.Download, options, nonGitSources...); err != nil {
 				return err
 			}
 		}
@@ -649,7 +661,8 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 			gitOptions := options
 			gitOptions.Excludes = copyExcludesWithoutContainerIgnore
 			gitOptions.IgnoreFile = ""
-			if err := s.builder.Add(copy.Dest, copy.Download, gitOptions, gitSources...); err != nil {
+			gitOptions.KeepGitDir = copy.KeepGitDir
+			if err := s.builder.AddContext(s.ctx, copy.Dest, copy.Download, gitOptions, gitSources...); err != nil {
 				return err
 			}
 		}
@@ -668,6 +681,13 @@ func (s *stageExecutor) performCopy(excludes []string, copies ...imagebuilder.Co
 // items in the passed-in mounts list which include a "from=" value.  The ""
 // key in the returned map corresponds to the default build context.
 func (s *stageExecutor) runStageMountPoints(mountList []string) (map[string]internal.StageMountDetails, error) {
+	urlOptions := &httpclient.URLOptions{
+		// These next two fields are set based on command line flags
+		// with more generic-sounding names.
+		CertPath:              s.systemContext.DockerCertPath,
+		InsecureSkipTLSVerify: s.systemContext.DockerInsecureSkipTLSVerify,
+		Proxy:                 s.executor.proxy,
+	}
 	stageMountPoints := make(map[string]internal.StageMountDetails)
 	stageMountPoints[""] = internal.StageMountDetails{
 		MountPoint:               s.executor.contextDir,
@@ -694,7 +714,7 @@ func (s *stageExecutor) runStageMountPoints(mountList []string) (map[string]inte
 						return nil, fmt.Errorf("unable to resolve argument %q: %w", val, fromErr)
 					}
 					// If the value corresponds to an additional build context,
-					// the mount source is either either the rootfs of the image,
+					// the mount source is either the rootfs of the image,
 					// the filesystem path, or a temporary directory populated
 					// with the contents of the URL, all in preference to any
 					// stage which might have the value as its name.
@@ -733,18 +753,14 @@ func (s *stageExecutor) runStageMountPoints(mountList []string) (map[string]inte
 								// additional context contains a tar file
 								// so download and explode tar to buildah
 								// temp and point context to that.
-								// TODO: the returned path is never cleaned up, leaking disk space.
-								path, subdir, err := define.TempDirForURL(tmpdir.GetTempDir(), internal.BuildahExternalArtifactsDir, additionalBuildContext.Value)
+								path, subdir, err := tmpdirpkg.ForURL(s.ctx, tmpdir.GetTempDir(), internal.BuildahExternalArtifactsDir, additionalBuildContext.Value, urlOptions)
 								if err != nil {
 									return nil, fmt.Errorf("unable to download context from external source %q: %w", additionalBuildContext.Value, err)
 								}
-								// point context dir to the extracted path
-								mountPoint = filepath.Join(path, subdir)
-								// populate cache for next RUN step
-								additionalBuildContext.DownloadedCache = mountPoint
-							} else {
-								mountPoint = additionalBuildContext.DownloadedCache
+								additionalBuildContext.downloadedTempDir = path
+								additionalBuildContext.DownloadedCache = filepath.Join(path, subdir)
 							}
+							mountPoint = additionalBuildContext.DownloadedCache
 						}
 						stageMountPoints[from] = internal.StageMountDetails{
 							IsAdditionalBuildContext: true,
@@ -761,7 +777,7 @@ func (s *stageExecutor) runStageMountPoints(mountList []string) (map[string]inte
 					}
 					// If the source's name is a stage, return a
 					// pointer to its rootfs.
-					if otherStage, ok := s.executor.stages[from]; ok && otherStage.index < s.index {
+					if otherStageIndex, otherStage := s.executor.stageIndex(from, s.stages[:s.index]); otherStageIndex != -1 {
 						stageMountPoints[from] = internal.StageMountDetails{
 							IsStage:    true,
 							DidExecute: otherStage.didExecute,
@@ -826,6 +842,11 @@ func parseSheBang(data string) string {
 // as a root directory.
 func (s *stageExecutor) Run(run imagebuilder.Run, config docker.Config) error {
 	logrus.Debugf("RUN %#v, %#v", run, config)
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
 	args := run.Args
 	heredocMounts := []Mount{}
 	if len(run.Files) > 0 {
@@ -848,11 +869,12 @@ func (s *stageExecutor) Run(run imagebuilder.Run, config docker.Config) error {
 				args = []string{run.Files[0].Data}
 			}
 		} else {
-			full := args[0]
+			var full strings.Builder
+			full.WriteString(args[0])
 			for _, file := range run.Files {
-				full += file.Data + "\n" + file.Name
+				full.WriteString(file.Data + "\n" + file.Name)
 			}
-			args = []string{full}
+			args = []string{full.String()}
 		}
 	}
 	stageMountPoints, err := s.runStageMountPoints(slices.Concat(run.Mounts, s.executor.transientRunMounts))
@@ -948,7 +970,7 @@ func (s *stageExecutor) Run(run imagebuilder.Run, config docker.Config) error {
 	if len(heredocMounts) > 0 {
 		options.Mounts = append(options.Mounts, heredocMounts...)
 	}
-	err = s.builder.Run(args, options)
+	err = s.builder.RunContext(s.ctx, args, options)
 
 	if s.executor.compatVolumes == types.OptionalBoolTrue {
 		// Only bother with saving/restoring the contents of volumes if
@@ -967,6 +989,11 @@ func (s *stageExecutor) Run(run imagebuilder.Run, config docker.Config) error {
 // imagebuilder parser didn't understand.
 func (s *stageExecutor) UnrecognizedInstruction(step *imagebuilder.Step) error {
 	errStr := fmt.Sprintf("Build error: Unknown instruction: %q ", strings.ToUpper(step.Command))
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
 	err := fmt.Sprintf(errStr+"%#v", step)
 	if s.executor.ignoreUnrecognizedInstructions {
 		logrus.Debug(err)
@@ -1005,13 +1032,19 @@ func (s *stageExecutor) sanitizeFrom(from, tmpdir string) (newFrom string, err e
 		return "", fmt.Errorf("parsing image name %q: %w", from, err)
 	}
 	// TODO: drop this part and just return an error... someday
-	return sanitize.ImageName(transportName, restOfImageName, s.executor.contextDir, tmpdir)
+	return sanitize.ImageName(s.executor.store, transportName, restOfImageName, s.executor.contextDir, tmpdir)
 }
 
 // prepare creates a working container based on the specified image, or if one
 // isn't specified, the first argument passed to the first FROM instruction we
 // can find in the stage's parsed tree.
 func (s *stageExecutor) prepare(ctx context.Context, from string, initializeIBConfig, rebase, preserveBaseImageAnnotations bool, pullPolicy define.PullPolicy) (builder *buildah.Builder, err error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	stage := s.stage
 	ib := stage.Builder
 	node := stage.Node
@@ -1031,11 +1064,8 @@ func (s *stageExecutor) prepare(ctx context.Context, from string, initializeIBCo
 	if s.executor.sourcePolicy != nil && from != "scratch" {
 		// Check if 'from' references a previous stage by name, index, or image ID
 		isStageRef := false
-		for i, st := range s.stages[:s.index] {
-			if st.Name == from || strconv.Itoa(i) == from {
-				isStageRef = true
-				break
-			}
+		if stageIndex, _ := s.executor.stageIndex(from, s.stages[:s.index]); stageIndex != -1 {
+			isStageRef = true
 		}
 		// Also check if 'from' is an image ID that was created by a previous stage
 		// (this happens when execute() resolves stage names to image IDs before calling prepare)
@@ -1221,6 +1251,11 @@ func (s *stageExecutor) prepare(ctx context.Context, from string, initializeIBCo
 		}
 		return nil, fmt.Errorf("mounting new container: %w", err)
 	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	if rebase {
 		// Make this our "current" working container.
 		s.mountPoint = mountPoint
@@ -1263,6 +1298,12 @@ func (*stageExecutor) stepRequiresLayer(step *imagebuilder.Step) bool {
 // working container root filesystem based on the image, it creates one.  Then
 // it returns that root filesystem's location.
 func (s *stageExecutor) getImageRootfs(ctx context.Context, image string) (mountPoint string, err error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	default:
+	}
+
 	if builder, ok := s.executor.containerMap[image]; ok {
 		return builder.MountPoint, nil
 	}
@@ -1290,8 +1331,31 @@ func (s *stageExecutor) getContentSummaryAfterAddingContent() string {
 	return summary
 }
 
+// setLinkedLayerHistory rewrites the CreatedBy of any linked layers appended
+// by the current step to match getCreatedBy(), which is what cache lookups
+// compare against. Relative destinations will never match without it.
+func (s *stageExecutor) setLinkedLayerHistory(node *parser.Node, addedContentSummary string, isLastStep bool, prevLinked int) error {
+	if len(s.builder.AppendedLinkedLayers) <= prevLinked {
+		return nil
+	}
+	createdBy, err := s.getCreatedBy(node, addedContentSummary, isLastStep)
+	if err != nil {
+		return fmt.Errorf("getting createdBy for linked layer: %w", err)
+	}
+	for i := prevLinked; i < len(s.builder.AppendedLinkedLayers); i++ {
+		s.builder.AppendedLinkedLayers[i].History.CreatedBy = createdBy
+	}
+	return nil
+}
+
 // Execute runs each of the steps in the stage's parsed tree, in turn.
 func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string, commitResults *buildah.CommitResults, onlyBaseImg bool, err error) {
+	select {
+	case <-ctx.Done():
+		return "", nil, false, ctx.Err()
+	default:
+	}
+
 	var resourceUsage rusage.Rusage
 	stage := s.stage
 	ib := stage.Builder
@@ -1300,8 +1364,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 	lastStage := !moreStages
 	onlyBaseImage := false
 	imageIsUsedLater := moreStages && (internalUtil.SetHas(s.executor.baseMap, stage.Name) || internalUtil.SetHas(s.executor.baseMap, strconv.Itoa(stage.Position)))
-	rootfsIsUsedLater := moreStages && (internalUtil.SetHas(s.executor.rootfsMap, stage.Name) || internalUtil.SetHas(s.executor.rootfsMap, strconv.Itoa(stage.Position)))
-
+	rootfsIsUsedLater := moreStages && internalUtil.SetHas(s.executor.rootfsMap, stage.Position)
 	// If the base image's name corresponds to the result of an earlier
 	// stage, make sure that stage has finished building an image, and
 	// substitute that image's ID for the base image's name here and force
@@ -1316,10 +1379,12 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 	pullPolicy := s.executor.pullPolicy
 	s.executor.stagesLock.Lock()
 	var preserveBaseImageAnnotationsAtStageStart bool
-	if stageImage, isPreviousStage := s.executor.imageMap[base]; isPreviousStage {
-		base = stageImage
-		pullPolicy = define.PullNever
-		preserveBaseImageAnnotationsAtStageStart = true
+	if otherStageIndex, _ := s.executor.stageIndexUnlocked(base, s.stages[:s.index]); otherStageIndex != -1 {
+		if stageImage, isPreviousStage := s.executor.imageMap[otherStageIndex]; isPreviousStage {
+			base = stageImage
+			pullPolicy = define.PullNever
+			preserveBaseImageAnnotationsAtStageStart = true
+		}
 	}
 	s.executor.stagesLock.Unlock()
 
@@ -1374,7 +1439,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 	// logCachePulled produces build log for cases when `--cache-from`
 	// is used and a valid intermediate image is pulled from remote source.
 	logCachePulled := func(cacheKey string, remote reference.Named) {
-		if !s.executor.quiet {
+		if !s.executor.quiet && logrus.IsLevelEnabled(logrus.WarnLevel) {
 			cachePullMessage := "--> Cache pulled from remote"
 			fmt.Fprintf(s.executor.out, "%s %s\n", cachePullMessage, fmt.Sprintf("%s:%s", remote.String(), cacheKey))
 		}
@@ -1382,13 +1447,13 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 	// logCachePush produces build log for cases when `--cache-to`
 	// is used and a valid intermediate image is pushed tp remote source.
 	logCachePush := func(cacheKey string) {
-		if !s.executor.quiet {
+		if !s.executor.quiet && logrus.IsLevelEnabled(logrus.WarnLevel) {
 			cachePushMessage := "--> Pushing cache"
 			fmt.Fprintf(s.executor.out, "%s %s\n", cachePushMessage, fmt.Sprintf("%s:%s", s.executor.cacheTo, cacheKey))
 		}
 	}
 	logCacheHit := func(cacheID string) {
-		if !s.executor.quiet {
+		if !s.executor.quiet && logrus.IsLevelEnabled(logrus.WarnLevel) {
 			cacheHitMessage := "--> Using cache"
 			fmt.Fprintf(s.executor.out, "%s %s\n", cacheHitMessage, cacheID)
 		}
@@ -1397,7 +1462,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 		if len(imgID) > 12 {
 			imgID = imgID[:12]
 		}
-		if s.executor.iidfile == "" {
+		if s.executor.iidfile == "" && logrus.IsLevelEnabled(logrus.WarnLevel) {
 			fmt.Fprintf(s.executor.out, "--> %s\n", imgID)
 		}
 	}
@@ -1423,9 +1488,13 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 			// to make some changes to just the config blob.  Whichever
 			// is the case, we need to commit() to create a new image.
 			logCommit(s.output, -1)
-			// No base image means there's nothing to put in a
-			// layer, so don't create one.
-			emptyLayer := (s.builder.FromImageID == "")
+			// Default to only creating a layer blob if there's
+			// something to put in it.  No base image means there's
+			// nothing to put in a layer.
+			var emptyLayer types.OptionalBool
+			if s.builder.FromImageID == "" {
+				emptyLayer = types.OptionalBoolTrue
+			}
 			createdBy, err := s.getCreatedBy(nil, "", lastStage)
 			if err != nil {
 				return "", nil, false, fmt.Errorf("unable to get createdBy for the node: %w", err)
@@ -1447,7 +1516,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 		// Generate build output from the new image, or the preexisting
 		// one if we didn't actually do anything, if needed.
 		for _, buildOutputOption := range buildOutputOptions {
-			if err := s.generateBuildOutput(buildOutputOption); err != nil {
+			if err := s.generateBuildOutput(ctx, buildOutputOption); err != nil {
 				return "", nil, onlyBaseImage, err
 			}
 		}
@@ -1491,18 +1560,17 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 		// Check if there's a --from if the step command is COPY.
 		// Also check the chmod and the chown flags for validity.
 		for _, flag := range step.Flags {
-			command := strings.ToUpper(step.Command)
 			// chmod, chown and from flags should have an '=' sign, '--chmod=', '--chown=' or '--from=' or '--exclude='
-			if command == "COPY" && (flag == "--chmod" || flag == "--chown" || flag == "--from" || flag == "--exclude") {
-				return "", nil, false, fmt.Errorf("COPY only supports the --chmod=<permissions> --chown=<uid:gid> --from=<image|stage> and the --exclude=<pattern> flags")
+			if step.Command == command.Copy && (flag == "--chmod" || flag == "--chown" || flag == "--from" || flag == "--exclude") {
+				return "", nil, false, fmt.Errorf("COPY only supports the --chmod=<permissions>, --chown=<uid:gid>, --from=<image|stage>, and --exclude=<pattern> flags")
 			}
-			if command == "ADD" && (flag == "--chmod" || flag == "--chown" || flag == "--checksum" || flag == "--exclude") {
-				return "", nil, false, fmt.Errorf("ADD only supports the --chmod=<permissions>, --chown=<uid:gid>, and --checksum=<checksum> --exclude=<pattern> flags")
+			if step.Command == command.Add && (flag == "--chmod" || flag == "--chown" || flag == "--checksum" || flag == "--exclude") {
+				return "", nil, false, fmt.Errorf("ADD only supports the --chmod=<permissions>, --chown=<uid:gid>, --checksum=<checksum>, and --exclude=<pattern> flags")
 			}
-			if strings.Contains(flag, "--from") && command == "COPY" {
+			if strings.Contains(flag, "--from") && step.Command == command.Copy {
 				arr := strings.Split(flag, "=")
 				if len(arr) != 2 {
-					return "", nil, false, fmt.Errorf("%s: invalid --from flag %q, should be --from=<name|stage>", command, flag)
+					return "", nil, false, fmt.Errorf("%s: invalid --from flag %q, should be --from=<name|stage>", strings.ToUpper(step.Command), flag)
 				}
 				// If arr[1] has an argument within it, resolve it to its
 				// value.  Otherwise just return the value found.
@@ -1531,7 +1599,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 					// replace with image set in build context
 					from = additionalBuildContext.Value
 					if _, err := s.getImageRootfs(ctx, from); err != nil {
-						return "", nil, false, fmt.Errorf("%s --from=%s: no stage or image found with that name", command, from)
+						return "", nil, false, fmt.Errorf("%s --from=%s: no stage or image found with that name", strings.ToUpper(step.Command), from)
 					}
 					break
 				}
@@ -1542,10 +1610,10 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				if isStage, err := s.executor.waitForStage(ctx, from, s.stages[:s.index]); isStage && err != nil {
 					return "", nil, false, err
 				}
-				if otherStage, ok := s.executor.stages[from]; ok && otherStage.index < s.index {
+				if otherStageIndex, _ := s.executor.stageIndex(from, s.stages[:s.index]); otherStageIndex != -1 {
 					break
 				} else if _, err = s.getImageRootfs(ctx, from); err != nil {
-					return "", nil, false, fmt.Errorf("%s --from=%s: no stage or image found with that name", command, from)
+					return "", nil, false, fmt.Errorf("%s --from=%s: no stage or image found with that name", strings.ToUpper(step.Command), from)
 				}
 				break
 			}
@@ -1572,6 +1640,11 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				logrus.Debugf("Error building at step %+v: %v", *step, err)
 				return "", nil, false, fmt.Errorf("building at STEP \"%s\": %w", step.Message, err)
 			}
+			select {
+			case <-ctx.Done():
+				return "", nil, false, ctx.Err()
+			default:
+			}
 			// In case we added content, retrieve its digest.
 			addedContentSummary := s.getContentSummaryAfterAddingContent()
 			if moreInstructions {
@@ -1590,26 +1663,31 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				s.builder.AddPrependedEmptyLayer(&timestamp, createdBy, "", "")
 				continue
 			}
-			// This is the last instruction for this stage,
-			// so we should commit this container to create
-			// an image, but only if it's the last stage,
-			// or if it's used as the basis for a later
-			// stage or we are forcing saving stages by
-			// --save-stages
+			// This is the last instruction for this stage, so we
+			// should commit this container to create an image, but
+			// only if it's the last stage, if it's used as the
+			// basis for a later stage, if we are just always
+			// saving stages due to --save-stages having been
+			// specified, or if we need to use it for generating
+			// custom build outputs.
 			if lastStage || imageIsUsedLater || s.executor.saveStages {
 				logCommit(s.output, i)
 				createdBy, err := s.getCreatedBy(node, addedContentSummary, lastStage && lastInstruction)
 				if err != nil {
 					return "", nil, false, fmt.Errorf("unable to get createdBy for the node: %w", err)
 				}
-				imgID, commitResults, err = s.commit(ctx, createdBy, !executedLayerStep, s.output, s.executor.squash, lastStage && lastInstruction)
+				var emptyLayer types.OptionalBool
+				if !executedLayerStep {
+					emptyLayer = types.OptionalBoolTrue
+				}
+				imgID, commitResults, err = s.commit(ctx, createdBy, emptyLayer, s.output, s.executor.squash, lastStage && lastInstruction)
 				if err != nil {
 					return "", nil, false, fmt.Errorf("committing container for step %+v: %w", *step, err)
 				}
 				logImageID(imgID)
 				// Generate build output if needed.
 				for _, buildOutputOption := range buildOutputOptions {
-					if err := s.generateBuildOutput(buildOutputOption); err != nil {
+					if err := s.generateBuildOutput(ctx, buildOutputOption); err != nil {
 						return "", nil, false, err
 					}
 				}
@@ -1618,6 +1696,12 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				commitResults = &buildah.CommitResults{}
 			}
 			break
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", nil, false, ctx.Err()
+		default:
 		}
 
 		// We're in a multi-layered build.
@@ -1633,10 +1717,10 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 			canMatchCacheOnlyAfterRun bool
 		)
 
-		// Only attempt to find cache if its needed, this part is needed
+		// Only attempt to find cache if it's needed, this part is needed
 		// so that if a step is using RUN --mount and mounts content from
 		// previous stages then it uses the freshly built stage instead
-		// of re-using the older stage from the store.
+		// of reusing the older stage from the store.
 		avoidLookingCache := false
 		var mounts []string
 		for _, a := range node.Flags {
@@ -1679,6 +1763,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				return "", nil, false, fmt.Errorf("failed while generating cache key: %w", err)
 			}
 		}
+
 		// Check if there's already an image based on our parent that
 		// has the same change that we're about to make, so far as we
 		// can tell.
@@ -1686,13 +1771,14 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 		// we need to call ib.Run() to correctly put the args together before
 		// determining if a cached layer with the same build args already exists
 		// and that is done in the if block below.
-		if checkForLayers && step.Command != "arg" && (!s.executor.squash || !lastInstruction || !lastStage) && !avoidLookingCache {
+		if checkForLayers && step.Command != command.Arg && (!s.executor.squash || !lastInstruction || !lastStage) && !avoidLookingCache {
 			// For `COPY` and `ADD`, history entries include digests computed from
 			// the content that's copied in.  We need to compute that information so that
 			// it can be used to evaluate the cache, which means we need to go ahead
 			// and copy the content.
 			canMatchCacheOnlyAfterRun = (step.Command == command.Add || step.Command == command.Copy)
 			if canMatchCacheOnlyAfterRun {
+				prevLinked := len(s.builder.AppendedLinkedLayers)
 				if err = ib.Run(step, s, noRunsRemaining); err != nil {
 					logrus.Debugf("Error building at step %+v: %v", *step, err)
 					return "", nil, false, fmt.Errorf("building at STEP \"%s\": %w", step.Message, err)
@@ -1700,6 +1786,9 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				// Retrieve the digest info for the content that we just copied
 				// into the rootfs.
 				addedContentSummary = s.getContentSummaryAfterAddingContent()
+				if err := s.setLinkedLayerHistory(node, addedContentSummary, lastInstruction && lastStage, prevLinked); err != nil {
+					return "", nil, false, err
+				}
 				// regenerate cache key with updated content summary
 				if needsCacheKey {
 					cacheKey, err = s.generateCacheKey(ctx, node, addedContentSummary, s.stepRequiresLayer(step), lastInstruction && lastStage)
@@ -1712,8 +1801,9 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 			if err != nil {
 				return "", nil, false, fmt.Errorf("checking if cached image exists from a previous build: %w", err)
 			}
-			// All the best effort to find cache on localstorage have failed try pulling
-			// cache from remote repo if `--cache-from` was configured.
+			// All the best efforts to find a suitable cache hit in local storage have
+			// failed; try pulling cache from a remote repo if `--cache-from` was
+			// configured.
 			if cacheID == "" && len(s.executor.cacheFrom) != 0 {
 				// only attempt to use cache again if pulling was successful
 				// otherwise do nothing and attempt to run the step, err != nil
@@ -1743,6 +1833,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 		if cacheID == "" && !canMatchCacheOnlyAfterRun {
 			// Process the instruction directly.
 			s.didExecute = true
+			prevLinked := len(s.builder.AppendedLinkedLayers)
 			if err = ib.Run(step, s, noRunsRemaining); err != nil {
 				logrus.Debugf("Error building at step %+v: %v", *step, err)
 				return "", nil, false, fmt.Errorf("building at STEP \"%s\": %w", step.Message, err)
@@ -1750,6 +1841,9 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 
 			// In case we added content, retrieve its digest.
 			addedContentSummary = s.getContentSummaryAfterAddingContent()
+			if err := s.setLinkedLayerHistory(node, addedContentSummary, lastInstruction && lastStage, prevLinked); err != nil {
+				return "", nil, false, err
+			}
 			// regenerate cache key with updated content summary
 			if needsCacheKey {
 				cacheKey, err = s.generateCacheKey(ctx, node, addedContentSummary, s.stepRequiresLayer(step), lastInstruction && lastStage)
@@ -1840,13 +1934,14 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 			// because at this point we want to save history for
 			// layers even if its a squashed build so that they
 			// can be part of the build cache.
-			imgID, commitResults, err = s.commit(ctx, createdBy, !s.stepRequiresLayer(step), commitName, false, lastStage && lastInstruction)
+			emptyLayer := types.NewOptionalBool(!s.stepRequiresLayer(step))
+			imgID, commitResults, err = s.commit(ctx, createdBy, emptyLayer, commitName, false, lastStage && lastInstruction)
 			if err != nil {
 				return "", nil, false, fmt.Errorf("committing container for step %+v: %w", *step, err)
 			}
 			// Generate build output if needed.
 			for _, buildOutputOption := range buildOutputOptions {
-				if err := s.generateBuildOutput(buildOutputOption); err != nil {
+				if err := s.generateBuildOutput(ctx, buildOutputOption); err != nil {
 					return "", nil, false, err
 				}
 			}
@@ -1880,13 +1975,14 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				// version of the image if that's what we're after,
 				// or a normal one if we need to scan the image while
 				// committing it.
-				imgID, commitResults, err = s.commit(ctx, createdBy, !s.stepRequiresLayer(step), commitName, s.executor.squash || s.executor.confidentialWorkload.Convert, lastStage && lastInstruction)
+				emptyLayer := types.NewOptionalBool(!s.stepRequiresLayer(step))
+				imgID, commitResults, err = s.commit(ctx, createdBy, emptyLayer, commitName, s.executor.squash || s.executor.confidentialWorkload.Convert, lastStage && lastInstruction)
 				if err != nil {
 					return "", nil, false, fmt.Errorf("committing final squash step %+v: %w", *step, err)
 				}
 				// Generate build output if needed.
 				for _, buildOutputOption := range buildOutputOptions {
-					if err := s.generateBuildOutput(buildOutputOption); err != nil {
+					if err := s.generateBuildOutput(ctx, buildOutputOption); err != nil {
 						return "", nil, false, err
 					}
 				}
@@ -1901,7 +1997,7 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 				// for us to perform `commit` anywhere in the code.
 				// Generate build output if needed.
 				for _, buildOutputOption := range buildOutputOptions {
-					if err := s.generateBuildOutput(buildOutputOption); err != nil {
+					if err := s.generateBuildOutput(ctx, buildOutputOption); err != nil {
 						return "", nil, false, err
 					}
 				}
@@ -2021,7 +2117,7 @@ func (s *stageExecutor) historyAndDiffIDsMatch(baseHistory []v1.History, baseDif
 }
 
 // getCreatedBy returns the value to store in the history entry for the node.
-// If the the passed-in addedContentSummary is not an empty string, it is
+// If the passed-in addedContentSummary is not an empty string, it is
 // assumed to have the digest information for the content if the node is ADD or
 // COPY.
 //
@@ -2053,7 +2149,7 @@ func (s *stageExecutor) getCreatedBy(node *parser.Node, addedContentSummary stri
 	case "RUN":
 		shArg := ""
 		buildArgs := s.getBuildArgsResolvedForRun()
-		appendCheckSum := ""
+		var appendCheckSum strings.Builder
 		for _, flag := range node.Flags {
 			var err error
 			mountOptionSource := ""
@@ -2077,9 +2173,9 @@ func (s *stageExecutor) getCreatedBy(node *parser.Node, addedContentSummary stri
 			}
 			// Source specified is part of stage, image or additional-build-context.
 			if mountOptionFrom != "" {
-				if stage, ok := s.executor.stages[mountOptionFrom]; ok {
-					// If source is a previous stage then checksum is image digest for that stage
-					if image, isPreviousStage := s.executor.imageDigestMap[stage.name]; isPreviousStage {
+				if otherStageIndex, _ := s.executor.stageIndex(mountOptionFrom, s.stages[:s.stage.Position]); otherStageIndex != -1 {
+					// If source is a previous stage then checksum is the image digest for that stage
+					if image, isPreviousStage := s.executor.imageDigestMap[otherStageIndex]; isPreviousStage {
 						mountCheckSum = image
 					}
 				} else {
@@ -2116,7 +2212,7 @@ func (s *stageExecutor) getCreatedBy(node *parser.Node, addedContentSummary stri
 			}
 			if mountCheckSum != "" {
 				// add a separator to appendCheckSum
-				appendCheckSum += ":" + mountCheckSum
+				appendCheckSum.WriteString(":" + mountCheckSum)
 			}
 		}
 		if len(node.Original) > 4 {
@@ -2134,7 +2230,7 @@ func (s *stageExecutor) getCreatedBy(node *parser.Node, addedContentSummary stri
 		if buildArgs != "" {
 			result = result + "|" + strconv.Itoa(len(strings.Split(buildArgs, " "))) + " " + buildArgs + " "
 		}
-		result = result + "/bin/sh -c " + shArg + heredoc + appendCheckSum + labelsAndAnnotations
+		result = result + "/bin/sh -c " + shArg + heredoc + appendCheckSum.String() + labelsAndAnnotations
 		return result, nil
 	case "ADD", "COPY":
 		destination := node
@@ -2222,6 +2318,12 @@ func (s *stageExecutor) getBuildArgsKey() string {
 
 // tagExistingImage adds names to an image already in the store
 func (s *stageExecutor) tagExistingImage(ctx context.Context, cacheID, output string) (string, *buildah.CommitResults, error) {
+	select {
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	default:
+	}
+
 	var manifestBytes []byte
 	var manifestType string
 	var ref reference.Canonical
@@ -2331,6 +2433,12 @@ func (s *stageExecutor) tagExistingImage(ctx context.Context, cacheID, output st
 // tag for the intermediate image which can be pushed and pulled to/from
 // the remote repository.
 func (s *stageExecutor) generateCacheKey(ctx context.Context, currNode *parser.Node, addedContentDigest string, buildAddsLayer bool, lastInstruction bool) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	default:
+	}
+
 	hash := sha256.New()
 	var baseHistory []v1.History
 	var diffIDs []digest.Digest
@@ -2385,6 +2493,12 @@ func cacheImageReferences(repos []reference.Named, cachekey string) ([]types.Ima
 // to perform push at the remote repository with cacheKey as the tag.
 // Returns error if fails otherwise returns nil.
 func (s *stageExecutor) pushCache(ctx context.Context, src, cacheKey string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
 	destList, err := cacheImageReferences(s.executor.cacheTo, cacheKey)
 	if err != nil {
 		return err
@@ -2426,6 +2540,12 @@ func (s *stageExecutor) pushCache(ctx context.Context, src, cacheKey string) err
 // image was pulled function returns image id otherwise returns empty
 // string "" or error if any error was encontered while pulling the cache.
 func (s *stageExecutor) pullCache(ctx context.Context, cacheKey string) (reference.Named, string, error) {
+	select {
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	default:
+	}
+
 	srcList, err := cacheImageReferences(s.executor.cacheFrom, cacheKey)
 	if err != nil {
 		return nil, "", err
@@ -2467,6 +2587,12 @@ func (s *stageExecutor) pullCache(ctx context.Context, cacheKey string) (referen
 // It verifies this by checking the parent of the top layer of the image and the history.
 // If more than one image matches as potential candidates then priority is given to the most recently built image.
 func (s *stageExecutor) intermediateImageExists(ctx context.Context, currNode *parser.Node, addedContentDigest string, buildAddsLayer bool, lastInstruction bool) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	default:
+	}
+
 	cacheCandidates := []storage.Image{}
 	// Get the list of images available in the image store
 	images, err := s.executor.store.Images()
@@ -2581,7 +2707,13 @@ func (s *stageExecutor) intermediateImageExists(ctx context.Context, currNode *p
 // commit writes the container's contents to an image, using a passed-in tag as
 // the name if there is one, generating a unique ID-based one otherwise.
 // or commit via any custom exporter if specified.
-func (s *stageExecutor) commit(ctx context.Context, createdBy string, emptyLayer bool, output string, squash, finalInstruction bool) (string, *buildah.CommitResults, error) {
+func (s *stageExecutor) commit(ctx context.Context, createdBy string, emptyLayer types.OptionalBool, output string, squash, finalInstruction bool) (string, *buildah.CommitResults, error) {
+	select {
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	default:
+	}
+
 	ib := s.stage.Builder
 	var imageRef types.ImageReference
 	if output != "" {
@@ -2715,7 +2847,8 @@ func (s *stageExecutor) commit(ctx context.Context, createdBy string, emptyLayer
 		SystemContext:         s.systemContext,
 		Squash:                squash,
 		OmitHistory:           s.executor.commonBuildOptions.OmitHistory,
-		EmptyLayer:            emptyLayer,
+		EmptyLayer:            emptyLayer == types.OptionalBoolTrue,
+		EmptyLayerIfEmptyDiff: emptyLayer == types.OptionalBoolUndefined,
 		OmitLayerHistoryEntry: s.hasLink,
 		BlobDirectory:         s.executor.blobDirectory,
 		SignBy:                s.executor.signBy,
@@ -2751,7 +2884,7 @@ func (s *stageExecutor) commit(ctx context.Context, createdBy string, emptyLayer
 	return results.ImageID, results, nil
 }
 
-func (s *stageExecutor) generateBuildOutput(buildOutputOpts output.BuildOutputOption) error {
+func (s *stageExecutor) generateBuildOutput(ctx context.Context, buildOutputOpts output.BuildOutputOption) error {
 	forceTimestamp := s.executor.timestamp
 	if s.executor.sourceDateEpoch != nil {
 		forceTimestamp = s.executor.sourceDateEpoch
@@ -2772,7 +2905,7 @@ func (s *stageExecutor) generateBuildOutput(buildOutputOpts output.BuildOutputOp
 		extractRootfsOpts.StripSetgidBit = true
 		extractRootfsOpts.StripXattrs = true
 	}
-	rc, errChan, err := s.builder.ExtractRootfs(buildah.CommitOptions{
+	rc, errChan, err := s.builder.ExtractRootfsContext(ctx, buildah.CommitOptions{
 		HistoryTimestamp:     s.executor.timestamp,
 		SourceDateEpoch:      s.executor.sourceDateEpoch,
 		RewriteTimestamp:     s.executor.rewriteTimestamp,
@@ -2797,12 +2930,22 @@ func (s *stageExecutor) generateBuildOutput(buildOutputOpts output.BuildOutputOp
 
 func (s *stageExecutor) EnsureContainerPath(path string) error {
 	logrus.Debugf("EnsureContainerPath %q in %q", path, s.builder.ContainerID)
-	return s.builder.EnsureContainerPathAs(path, "", nil)
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
+	return s.builder.EnsureContainerPathAsContext(s.ctx, path, "", nil)
 }
 
 func (s *stageExecutor) EnsureContainerPathAs(path, user string, mode *os.FileMode) error {
 	logrus.Debugf("EnsureContainerPath %q (owner %q, mode %o) in %q", path, user, mode, s.builder.ContainerID)
-	return s.builder.EnsureContainerPathAs(path, user, mode)
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	default:
+	}
+	return s.builder.EnsureContainerPathAsContext(s.ctx, path, user, mode)
 }
 
 // buildMetadata constructs the text at the end of the createdBy value for the
@@ -2812,9 +2955,9 @@ func (s *stageExecutor) EnsureContainerPathAs(path, user string, mode *os.FileMo
 // flag set differently should be reflected in its result.  Some build settings
 // only take affect at the final step, so only note those when they're applied.
 func (s *stageExecutor) buildMetadata(isLastStep bool, isAddOrCopy bool) string {
-	unsetLabels := ""
+	var unsetLabels strings.Builder
 	inheritLabels := ""
-	unsetAnnotations := ""
+	var unsetAnnotations strings.Builder
 	inheritAnnotations := ""
 	newAnnotations := ""
 	layerMutations := ""
@@ -2825,12 +2968,12 @@ func (s *stageExecutor) buildMetadata(isLastStep bool, isAddOrCopy bool) string 
 	}
 	// If --unsetlabel was used to clear a label, make a note of it.
 	for _, label := range s.executor.unsetLabels {
-		unsetLabels += "|unsetLabel=" + label
+		unsetLabels.WriteString("|unsetLabel=" + label)
 	}
 	if isLastStep {
 		// If --unsetannotation was used to clear an annotation, make a note of it.
 		for _, annotation := range s.executor.unsetAnnotations {
-			unsetAnnotations += "|unsetAnnotation=" + annotation
+			unsetAnnotations.WriteString("|unsetAnnotation=" + annotation)
 		}
 		// If --inherit-annotation was manually set to false then we cleared the inherited annotations.
 		if s.executor.inheritAnnotations == types.OptionalBoolFalse {
@@ -2863,7 +3006,7 @@ func (s *stageExecutor) buildMetadata(isLastStep bool, isAddOrCopy bool) string 
 	}
 
 	if isAddOrCopy {
-		return unsetLabels + " " + inheritLabels + " " + unsetAnnotations + " " + inheritAnnotations + " " + layerMutations + " " + newAnnotations
+		return unsetLabels.String() + " " + inheritLabels + " " + unsetAnnotations.String() + " " + inheritAnnotations + " " + layerMutations + " " + newAnnotations
 	}
-	return unsetLabels + inheritLabels + unsetAnnotations + inheritAnnotations + layerMutations + newAnnotations
+	return unsetLabels.String() + inheritLabels + unsetAnnotations.String() + inheritAnnotations + layerMutations + newAnnotations
 }
