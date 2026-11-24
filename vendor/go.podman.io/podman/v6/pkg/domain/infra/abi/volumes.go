@@ -125,6 +125,12 @@ func (ic *ContainerEngine) VolumeInspect(_ context.Context, namesOrIds []string,
 	for _, v := range vols {
 		inspectOut, err := v.Inspect()
 		if err != nil {
+			if opts.All && errors.Is(err, define.ErrNoSuchVolume) {
+				// Volume must have been removed in the meantime,
+				// because all volumes were requested just ignore
+				// the case to make inspecting all volumes not fail randomly.
+				continue
+			}
 			return nil, nil, err
 		}
 		config := entities.VolumeConfigResponse{
@@ -203,8 +209,7 @@ func (ic *ContainerEngine) VolumeMounted(_ context.Context, nameOrID string) (*e
 	}
 	mountCount, err := vol.MountCount()
 	if err != nil {
-		// FIXME: this error should probably be returned
-		return &entities.BoolReport{Value: false}, nil //nolint: nilerr
+		return nil, err
 	}
 	if mountCount > 0 {
 		return &entities.BoolReport{Value: true}, nil
@@ -279,4 +284,13 @@ func (ic *ContainerEngine) VolumeImport(_ context.Context, nameOrID string, opti
 	}
 
 	return nil
+}
+
+func (ic *ContainerEngine) VolumeRename(ctx context.Context, nameOrID string, opts entities.VolumeRenameOptions) error {
+	vol, err := ic.Libpod.LookupVolume(nameOrID)
+	if err != nil {
+		return err
+	}
+	_, err = ic.Libpod.RenameVolume(ctx, vol, opts.NewName)
+	return err
 }

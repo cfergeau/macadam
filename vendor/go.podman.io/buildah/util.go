@@ -1,6 +1,7 @@
 package buildah
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -151,24 +152,20 @@ func IsContainer(id string, store storage.Store) (bool, error) {
 // Copy content from the directory "src" to the directory "dest", ensuring that
 // content from outside of "root" (which is a parent of "src" or "src" itself)
 // isn't read.
-func extractWithTar(root, src, dest string) error {
+func extractWithTar(ctx context.Context, root, src, dest string) error {
 	var getErr, putErr error
 	var wg sync.WaitGroup
 
 	pipeReader, pipeWriter := io.Pipe()
 
-	wg.Add(1)
-	go func() {
-		getErr = copier.Get(root, src, copier.GetOptions{}, []string{"."}, pipeWriter)
+	wg.Go(func() {
+		getErr = copier.GetContext(ctx, root, src, copier.GetOptions{}, []string{"."}, pipeWriter)
 		pipeWriter.Close()
-		wg.Done()
-	}()
-	wg.Add(1)
-	go func() {
-		putErr = copier.Put(dest, dest, copier.PutOptions{}, pipeReader)
+	})
+	wg.Go(func() {
+		putErr = copier.PutContext(ctx, dest, dest, copier.PutOptions{}, pipeReader)
 		pipeReader.Close()
-		wg.Done()
-	}()
+	})
 	wg.Wait()
 
 	if getErr != nil {

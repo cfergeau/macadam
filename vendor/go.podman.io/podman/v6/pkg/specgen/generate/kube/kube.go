@@ -11,15 +11,18 @@ import (
 	"math"
 	"net"
 	"os"
-	"regexp"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.podman.io/storage/pkg/regexp"
+
 	"github.com/docker/go-units"
 	spec "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/sirupsen/logrus"
 	"go.podman.io/common/libimage"
 	"go.podman.io/common/libnetwork/types"
 	"go.podman.io/common/pkg/config"
@@ -27,6 +30,7 @@ import (
 	"go.podman.io/common/pkg/secrets"
 	"go.podman.io/image/v5/manifest"
 	itypes "go.podman.io/image/v5/types"
+	"go.podman.io/podman/v6/libpod"
 	"go.podman.io/podman/v6/libpod/define"
 	ann "go.podman.io/podman/v6/pkg/annotations"
 	"go.podman.io/podman/v6/pkg/domain/entities"
@@ -35,12 +39,21 @@ import (
 	"go.podman.io/podman/v6/pkg/k8s.io/apimachinery/pkg/util/intstr"
 	"go.podman.io/podman/v6/pkg/specgen"
 	"go.podman.io/podman/v6/pkg/specgen/generate"
+	"go.podman.io/podman/v6/pkg/specgenutil"
 	systemdDefine "go.podman.io/podman/v6/pkg/systemd/define"
 	"go.podman.io/podman/v6/pkg/util"
 	"go.podman.io/storage/pkg/system"
 	"sigs.k8s.io/yaml"
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 )
+
+func restoreKubeAnnotationAliases(annotations map[string]string, containerName string) {
+	for _, alias := range define.OCIRuntimeAnnotationAliases {
+		if value, ok := annotations[alias.Kube+"/"+containerName]; ok {
+			annotations[alias.Runtime] = value
+		}
+	}
+}
 
 func ToPodOpt(_ context.Context, podName string, p entities.PodCreateOptions, publishAllPorts bool, podYAML *v1.PodTemplateSpec) (entities.PodCreateOptions, error) {
 	p.Net = &entities.NetOptions{NoHosts: p.Net.NoHosts, NoHostname: p.Net.NoHostname}
@@ -87,7 +100,10 @@ func ToPodOpt(_ context.Context, podName string, p entities.PodCreateOptions, pu
 		}
 		p.Net.AddHosts = hosts
 	}
-	podPorts := getPodPorts(podYAML.Spec.Containers, publishAllPorts)
+	podPorts, err := getPodPorts(podYAML.Spec.Containers, publishAllPorts)
+	if err != nil {
+		return p, err
+	}
 	p.Net.PublishPorts = podPorts
 
 	if dnsConfig := podYAML.Spec.DNSConfig; dnsConfig != nil {
@@ -153,8 +169,10 @@ type CtrSpecGenOptions struct {
 	PodInfraID string
 	// ConfigMaps the configuration maps for environment variables
 	ConfigMaps []v1.ConfigMap
-	// SeccompPaths for finding the seccomp profile path
-	SeccompPaths *KubeSeccompPaths
+	// SeccompAnnotationPaths contains deprecated annotation-based seccomp profiles parsed from the pod
+	SeccompAnnotationPaths *SeccompAnnotationPaths
+	// SeccompProfileRoot is the base directory for Localhost seccomp profiles
+	SeccompProfileRoot string
 	// ReadOnly make all containers root file system readonly
 	ReadOnly itypes.OptionalBool
 	// RestartPolicy defines the restart policy of the container
@@ -276,7 +294,11 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 
 	s.InitContainerType = opts.InitContainerType
 
-	setupSecurityContext(s, opts.Container.SecurityContext, opts.PodSecurityContext)
+	err = setupSecurityContext(s, opts.Container.SecurityContext, opts.PodSecurityContext, opts.SeccompProfileRoot, opts.SeccompAnnotationPaths, opts.Container.Name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure securityContext: %w", err)
+	}
+
 	err = setupLivenessProbe(s, opts.Container, opts.RestartPolicy)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure livenessProbe: %w", err)
@@ -286,15 +308,7 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 		return nil, fmt.Errorf("failed to configure startupProbe: %w", err)
 	}
 
-	// Since we prefix the container name with pod name to work-around the uniqueness requirement,
-	// the seccomp profile should reference the actual container name from the YAML
-	// but apply to the containers with the prefixed name
-	s.SeccompProfilePath = opts.SeccompPaths.FindForContainer(opts.Container.Name)
-
-	err = setupContainerResources(s, opts.Container)
-	if err != nil {
-		return nil, fmt.Errorf("failed to configure container resources: %w", err)
-	}
+	setupContainerResources(s, opts.Container)
 
 	err = setupContainerDevices(s, opts.Container)
 	if err != nil {
@@ -377,6 +391,7 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 		annotations[ann.SandboxID] = opts.PodInfraID
 	}
 	s.Annotations = annotations
+	restoreKubeAnnotationAliases(s.Annotations, opts.Container.Name)
 
 	if containerCIDFile, ok := opts.Annotations[define.InspectAnnotationCIDFile+"/"+opts.Container.Name]; ok {
 		s.Annotations[define.InspectAnnotationCIDFile] = containerCIDFile
@@ -396,11 +411,12 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 		if err != nil {
 			return nil, err
 		}
+		limit := specgenutil.PidsLimitForOCI(pidslimitAsInt)
 		if s.ResourceLimits == nil {
 			s.ResourceLimits = &spec.LinuxResources{}
 		}
 		s.ResourceLimits.Pids = &spec.LinuxPids{
-			Limit: &pidslimitAsInt,
+			Limit: &limit,
 		}
 	}
 
@@ -474,10 +490,9 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 	s.Annotations[define.KubeHealthCheckAnnotation] = "true"
 
 	// Environment Variables
-	envs := map[string]string{}
-	for _, env := range imageData.Config.Env {
-		key, val, _ := strings.Cut(env, "=")
-		envs[key] = val
+	envs, err := generate.ParseImageEnvs(imageData.Config.Env)
+	if err != nil {
+		return nil, err
 	}
 
 	// Process envFrom first (lower precedence)
@@ -596,12 +611,19 @@ func ToSpecGen(ctx context.Context, opts *CtrSpecGenOptions) (*specgen.SpecGener
 			}
 			s.Volumes = append(s.Volumes, &emptyDirVolume)
 		case KubeVolumeTypeEmptyDirTmpfs:
-			memVolume := spec.Mount{
-				Destination: volume.MountPath,
-				Type:        define.TypeTmpfs,
-				Source:      define.TypeTmpfs,
+			// A named volume, so the tmpfs is shared by every container in the pod.
+			tmpfsOptions := append(slices.Clone(options), "volume-opt=type="+define.TypeTmpfs)
+			if volumeSource.SizeLimit > 0 {
+				tmpfsOptions = append(tmpfsOptions, fmt.Sprintf("volume-opt=o=size=%d", volumeSource.SizeLimit))
 			}
-			s.Mounts = append(s.Mounts, memVolume)
+			memVolume := specgen.NamedVolume{
+				Dest:        volume.MountPath,
+				Name:        volumeSource.Source,
+				Options:     tmpfsOptions,
+				IsAnonymous: true,
+				SubPath:     volume.SubPath,
+			}
+			s.Volumes = append(s.Volumes, &memVolume)
 		case KubeVolumeTypeImage:
 			imageVolume := specgen.ImageVolume{
 				Destination: volume.MountPath,
@@ -878,7 +900,7 @@ func makeHealthCheck(inCmd string, interval int32, retries int32, timeout int32,
 	return &hc, nil
 }
 
-func setupContainerResources(s *specgen.SpecGenerator, containerYAML v1.Container) error {
+func setupContainerResources(s *specgen.SpecGenerator, containerYAML v1.Container) {
 	s.ResourceLimits = &spec.LinuxResources{}
 	milliCPU := containerYAML.Resources.Limits.Cpu().MilliValue()
 	if milliCPU > 0 {
@@ -889,15 +911,9 @@ func setupContainerResources(s *specgen.SpecGenerator, containerYAML v1.Containe
 		}
 	}
 
-	limit, err := quantityToInt64(containerYAML.Resources.Limits.Memory())
-	if err != nil {
-		return fmt.Errorf("failed to set memory limit: %w", err)
-	}
+	limit := quantityToInt64(containerYAML.Resources.Limits.Memory())
 
-	memoryRes, err := quantityToInt64(containerYAML.Resources.Requests.Memory())
-	if err != nil {
-		return fmt.Errorf("failed to set memory reservation: %w", err)
-	}
+	memoryRes := quantityToInt64(containerYAML.Resources.Requests.Memory())
 
 	if limit > 0 || memoryRes > 0 {
 		s.ResourceLimits.Memory = &spec.LinuxMemory{}
@@ -910,8 +926,6 @@ func setupContainerResources(s *specgen.SpecGenerator, containerYAML v1.Containe
 	if memoryRes > 0 {
 		s.ResourceLimits.Memory.Reservation = &memoryRes
 	}
-
-	return nil
 }
 
 const PodmanDeviceResourcePrefix = "io.podman/device"
@@ -957,7 +971,7 @@ func setupContainerDevices(s *specgen.SpecGenerator, containerYAML v1.Container)
 	return nil
 }
 
-func setupSecurityContext(s *specgen.SpecGenerator, securityContext *v1.SecurityContext, podSecurityContext *v1.PodSecurityContext) {
+func setupSecurityContext(s *specgen.SpecGenerator, securityContext *v1.SecurityContext, podSecurityContext *v1.PodSecurityContext, profileRoot string, seccompAnnotationPaths *SeccompAnnotationPaths, ctrName string) error {
 	if securityContext == nil {
 		securityContext = &v1.SecurityContext{}
 	}
@@ -1002,6 +1016,54 @@ func setupSecurityContext(s *specgen.SpecGenerator, securityContext *v1.Security
 			s.SelinuxOpts = append(s.SelinuxOpts, fmt.Sprintf("filetype:%s", seopt.FileType))
 		}
 	}
+
+	seccompProfile := securityContext.SeccompProfile
+	if seccompProfile == nil && seccompAnnotationPaths != nil {
+		// Since we prefix the container name with pod name to work-around the uniqueness requirement,
+		// the seccomp profile should reference the actual container name from the YAML
+		// but apply to the containers with the prefixed name
+		if seccompAnnotationPath, ok := seccompAnnotationPaths.FindForContainer(ctrName); ok {
+			s.SeccompProfilePath = seccompAnnotationPath
+			logrus.Warnf("Container %q: Kubernetes seccomp annotation is deprecated; use securityContext.seccompProfile instead", ctrName)
+		}
+	}
+	if seccompProfile == nil && s.SeccompProfilePath == "" {
+		seccompProfile = podSecurityContext.SeccompProfile
+	}
+	if seccompProfile == nil && s.SeccompProfilePath == "" && seccompAnnotationPaths != nil {
+		if seccompAnnotationPaths.podPath != "" {
+			s.SeccompProfilePath = seccompAnnotationPaths.podPath
+			logrus.Warn("Pod-level Kubernetes seccomp annotation is deprecated; use spec.securityContext.seccompProfile instead")
+		}
+	}
+	if seccompProfile == nil && s.SeccompProfilePath == "" {
+		seccompProfile = &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}
+	}
+
+	if seccompProfile != nil {
+		switch seccompProfile.Type {
+		case v1.SeccompProfileTypeRuntimeDefault:
+			seccompProfilePath, err := libpod.DefaultSeccompPath()
+			if err != nil {
+				return err
+			}
+			s.SeccompProfilePath = seccompProfilePath
+		case v1.SeccompProfileTypeUnconfined:
+			s.SeccompProfilePath = "unconfined"
+		case v1.SeccompProfileTypeLocalhost:
+			if seccompProfile.LocalhostProfile == nil || *seccompProfile.LocalhostProfile == "" {
+				return fmt.Errorf("seccomp profile type %q requires localhostProfile", seccompProfile.Type)
+			}
+			localhostProfile := *seccompProfile.LocalhostProfile
+			if err := validateSeccompLocalhostProfile(localhostProfile); err != nil {
+				return fmt.Errorf("invalid seccomp profile path %q: %w", localhostProfile, err)
+			}
+			s.SeccompProfilePath = filepath.Join(profileRoot, filepath.FromSlash(localhostProfile))
+		default:
+			return fmt.Errorf("invalid seccomp profile type: %s", seccompProfile.Type)
+		}
+	}
+
 	if caps := securityContext.Capabilities; caps != nil {
 		for _, capability := range caps.Add {
 			s.CapAdd = append(s.CapAdd, string(capability))
@@ -1031,18 +1093,18 @@ func setupSecurityContext(s *specgen.SpecGenerator, securityContext *v1.Security
 	for _, group := range podSecurityContext.SupplementalGroups {
 		s.Groups = append(s.Groups, strconv.FormatInt(group, 10))
 	}
+
+	return nil
 }
 
-func quantityToInt64(quantity *resource.Quantity) (int64, error) {
+func quantityToInt64(quantity *resource.Quantity) int64 {
 	if i, ok := quantity.AsInt64(); ok {
-		return i, nil
+		return i
 	}
 
-	if i, ok := quantity.AsDec().Unscaled(); ok {
-		return i, nil
-	}
-
-	return 0, fmt.Errorf("quantity cannot be represented as int64: %v", quantity)
+	// Value() properly accounts for the decimal scale, unlike
+	// AsDec().Unscaled() which silently drops it.
+	return quantity.Value()
 }
 
 // read a k8s secret in JSON/YAML format from the secret manager
@@ -1058,7 +1120,7 @@ func k8sSecretFromSecretManager(name string, secretsManager *secrets.SecretsMana
 		secrets = make(map[string][]byte)
 		var secret v1.Secret
 		if err := yaml.Unmarshal(inputSecret, &secret); err != nil {
-			return nil, fmt.Errorf("secret %v is not valid JSON/YAML: %v", name, err)
+			return nil, fmt.Errorf("secret %v is not valid JSON/YAML: %w", name, err)
 		}
 
 		maps.Copy(secrets, secret.Data)
@@ -1141,7 +1203,7 @@ func envVarValue(env v1.EnvVar, opts *CtrSpecGenOptions) (*string, error) {
 				err = fmt.Errorf("secret %v has not %v key", secKeyRef.Name, secKeyRef.Key)
 			}
 			if secKeyRef.Optional == nil || !*secKeyRef.Optional {
-				return nil, fmt.Errorf("cannot set env %v: %v", env.Name, err)
+				return nil, fmt.Errorf("cannot set env %v: %w", env.Name, err)
 			}
 			return nil, nil
 		}
@@ -1158,13 +1220,13 @@ func envVarValue(env v1.EnvVar, opts *CtrSpecGenOptions) (*string, error) {
 	return &env.Value, nil
 }
 
+var (
+	fieldPathLabelRegex      = regexp.Delayed(`^metadata.labels\['(.+)'\]$`)
+	fieldPathAnnotationRegex = regexp.Delayed(`^metadata.annotations\['(.+)'\]$`)
+)
+
 func envVarValueFieldRef(env v1.EnvVar, opts *CtrSpecGenOptions) (*string, error) {
 	fieldRef := env.ValueFrom.FieldRef
-
-	fieldPathLabelPattern := `^metadata.labels\['(.+)'\]$`
-	fieldPathLabelRegex := regexp.MustCompile(fieldPathLabelPattern)
-	fieldPathAnnotationPattern := `^metadata.annotations\['(.+)'\]$`
-	fieldPathAnnotationRegex := regexp.MustCompile(fieldPathAnnotationPattern)
 
 	fieldPath := fieldRef.FieldPath
 
@@ -1299,9 +1361,20 @@ func getContainerResources(container v1.Container) (v1.ResourceRequirements, err
 }
 
 // getPodPorts converts a slice of kube container descriptions to an
-// array of portmapping
-func getPodPorts(containers []v1.Container, publishAll bool) []types.PortMapping {
+// array of portmapping.
+// It returns an error if two containers in the same pod bind to the
+// same host port (same hostIP + hostPort + protocol combination).
+func getPodPorts(containers []v1.Container, publishAll bool) ([]types.PortMapping, error) {
+	type portKey struct {
+		hostIP   string
+		hostPort int32
+		protocol string
+	}
+
 	var infraPorts []types.PortMapping
+	// Track which container claimed each (hostIP, hostPort, protocol) tuple.
+	usedPorts := make(map[portKey]string)
+
 	for _, container := range containers {
 		for _, p := range container.Ports {
 			if p.HostPort != 0 && p.ContainerPort == 0 {
@@ -1322,9 +1395,18 @@ func getPodPorts(containers []v1.Container, publishAll bool) []types.PortMapping
 			// only hostPort is utilized in podman context, all container ports
 			// are accessible inside the shared network namespace
 			if p.HostPort != 0 {
+				key := portKey{
+					hostIP:   p.HostIP,
+					hostPort: p.HostPort,
+					protocol: strings.ToLower(string(p.Protocol)),
+				}
+				if prev, exists := usedPorts[key]; exists {
+					return nil, fmt.Errorf("containers %q and %q both bind to host port %d/%s", prev, container.Name, p.HostPort, strings.ToLower(string(p.Protocol)))
+				}
+				usedPorts[key] = container.Name
 				infraPorts = append(infraPorts, portBinding)
 			}
 		}
 	}
-	return infraPorts
+	return infraPorts, nil
 }

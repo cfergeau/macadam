@@ -14,7 +14,21 @@ const (
 	BuildOutputTar      BuildOutputType = 3
 )
 
-// BuildOutputOptions contains the the outcome of parsing the value of a build --output flag
+func (b BuildOutputType) String() string {
+	switch b {
+	case BuildOutputInvalid:
+		return "invalid (unset)!"
+	case BuildOutputStdout:
+		return "stdout"
+	case BuildOutputLocalDir:
+		return "local"
+	case BuildOutputTar:
+		return "tar"
+	}
+	return fmt.Sprintf("unknown %d!", int(b))
+}
+
+// BuildOutputOptions contains the outcome of parsing the value of a build --output flag
 type BuildOutputOption struct {
 	Type BuildOutputType
 	Path string // Only valid if Type is local dir or tar

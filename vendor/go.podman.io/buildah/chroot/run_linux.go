@@ -43,7 +43,7 @@ var (
 		"RLIMIT_STACK":      unix.RLIMIT_STACK,
 	}
 	rlimitsReverseMap = map[int]string{}
-	mountFlagMap      = map[int]string{
+	mountFlagMap      = map[uintptr]string{
 		unix.MS_ACTIVE:       "MS_ACTIVE",
 		unix.MS_BIND:         "MS_BIND",
 		unix.MS_BORN:         "MS_BORN",
@@ -91,9 +91,9 @@ var (
 func mountFlagNames(flags uintptr) []string {
 	var names []string
 	for flag, name := range mountFlagMap {
-		if int(flags)&flag == flag {
+		if flags&flag == flag {
 			names = append(names, name)
-			flags = flags &^ (uintptr(flag))
+			flags = flags &^ flag
 		}
 	}
 	if flags != 0 { // got some unknown leftovers
@@ -109,7 +109,7 @@ func statFlagNames(flags uintptr) []string {
 	for flag, name := range statFlagMap {
 		if int(flags)&flag == flag {
 			names = append(names, name)
-			flags = flags &^ (uintptr(flag))
+			flags = flags &^ uintptr(flag)
 		}
 	}
 	if flags != 0 { // got some unknown leftovers
@@ -837,4 +837,17 @@ func setPdeathsig(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
+}
+
+// setgroupsDenied reports whether this process's user namespace denies
+// setgroups(). Returns false on read error, so callers still attempt it.
+func setgroupsDenied() bool {
+	setgroupState, err := os.ReadFile("/proc/self/setgroups")
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logrus.Warnf("error reading /proc/self/setgroups: %v", err)
+		}
+		return false
+	}
+	return strings.TrimSpace(string(setgroupState)) == "deny"
 }

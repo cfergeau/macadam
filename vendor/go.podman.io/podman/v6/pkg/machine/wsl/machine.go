@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -25,6 +24,7 @@ import (
 	"go.podman.io/podman/v6/pkg/specgen"
 	"go.podman.io/podman/v6/utils"
 	"go.podman.io/storage/pkg/configfile"
+	"go.podman.io/storage/pkg/stringutils"
 )
 
 var (
@@ -36,7 +36,11 @@ var (
 // TODO like provisionWSL, i think this needs to be pushed to use common
 // paths and types where possible
 func unprovisionWSL(mc *vmconfigs.MachineConfig) error {
-	dist := env.WithToolPrefix(mc.Name)
+	return unprovisionWSLByName(mc.Name)
+}
+
+func unprovisionWSLByName(name string) error {
+	dist := env.WithToolPrefix(name)
 	if err := terminateDist(dist); err != nil {
 		logrus.Error(err)
 	}
@@ -49,7 +53,7 @@ func unprovisionWSL(mc *vmconfigs.MachineConfig) error {
 		return err
 	}
 	distDir := filepath.Join(vmDataDir, "wsldist")
-	distTarget := filepath.Join(distDir, mc.Name)
+	distTarget := filepath.Join(distDir, name)
 	return utils.GuardedRemoveAll(distTarget)
 }
 
@@ -89,6 +93,15 @@ func provisionWSLDist(name string, imagePath string, prompt string) (string, err
 		return "", fmt.Errorf("the WSL import of guest OS failed: %w", err)
 	}
 
+	// From now on, unregister the WSL distribution in case of error.
+	defer func() {
+		if err != nil {
+			if e := unprovisionWSLByName(name); e != nil {
+				logrus.Error(e)
+			}
+		}
+	}()
+
 	// Fixes newuidmap
 	if err = wslInvoke(dist, "rpm", "--restore", "shadow-utils"); err != nil {
 		return "", fmt.Errorf("package permissions restore of shadow-utils on guest OS failed: %w", err)
@@ -105,12 +118,24 @@ func provisionWSLDist(name string, imagePath string, prompt string) (string, err
 	return dist, nil
 }
 
+func verifyWSLVersion(rootful bool) error {
+	// WSL v2.5.1 or later is required. Earlier versions will fail to
+	// start Podman machines because they supported cgroupv1.
+	if !wutil.WSLVersionAtLeast(2, 5, 1) {
+		return fmt.Errorf("WSL version 2.5.1 or later is required to run Podman. Please upgrade WSL with: wsl --update")
+	}
+
+	// WSL v2.7.5 or later is required in rootful mode. Earlier versions
+	// don't support nftables:
+	// https://github.com/podman-container-tools/podman/issues/25201
+	if rootful && !wutil.WSLVersionAtLeast(2, 7, 5) {
+		return fmt.Errorf("WSL version 2.7.5 or later is required to run Podman in rootful mode. Please use rootless mode or upgrade WSL with: wsl --update")
+	}
+	return nil
+}
+
 func createKeys(mc *vmconfigs.MachineConfig, dist string) error {
 	user := mc.SSH.RemoteUsername
-
-	if err := terminateDist(dist); err != nil {
-		return fmt.Errorf("could not cycle WSL dist: %w", err)
-	}
 
 	identityPath := mc.SSH.IdentityPath + ".pub"
 
@@ -172,10 +197,6 @@ func configureSystem(mc *vmconfigs.MachineConfig, dist string, ansibleConfig *vm
 			return err
 		}
 
-		if err := wslPipe(containersConf, dist, "sh", "-c", "cat > /etc/containers/containers.conf"); err != nil {
-			return fmt.Errorf("could not create containers.conf for guest OS: %w", err)
-		}
-
 		if err := setupPodmanDockerSock(dist, mc.HostUser.Rootful); err != nil {
 			return err
 		}
@@ -189,7 +210,15 @@ func configureSystem(mc *vmconfigs.MachineConfig, dist string, ansibleConfig *vm
 		}
 	}
 
-	return changeDistUserModeNetworking(dist, user, mc.ImagePath.GetPath(), mc.WSLHypervisor.UserModeNetworking)
+	if err := writeWslConf(dist, user); err != nil {
+		return err
+	}
+
+	if mc.WSLHypervisor.UserModeNetworking {
+		return changeDistUserModeNetworking(dist, mc.ImagePath.GetPath(), true)
+	}
+
+	return nil
 }
 
 func configureBindMounts(dist string, user string) error {
@@ -202,7 +231,9 @@ func configureBindMounts(dist string, user string) error {
 		return err
 	}
 
-	if err := wslPipe(fmt.Sprintf(bindMountConfigDirSystemService, wslPath), dist, "sh", "-c", "cat > "+configBindSysUnitPath); err != nil {
+	quotedWslPath := stringutils.ShellQuoteArguments([]string{wslPath})
+	bindMountConfigDirSystemServiceFormatted := fmt.Sprintf(bindMountConfigDirSystemService, quotedWslPath)
+	if err := wslPipe(bindMountConfigDirSystemServiceFormatted, dist, "sh", "-c", "cat > "+configBindSysUnitPath); err != nil {
 		return fmt.Errorf("could not create podman config mount service file for guest OS: %w", err)
 	}
 
@@ -267,20 +298,6 @@ func enableUserLinger(mc *vmconfigs.MachineConfig, dist string) error {
 }
 
 func installScripts(dist string) error {
-	if err := wslPipe(enterns, dist, "sh", "-c",
-		"cat > /usr/local/bin/enterns; chmod 755 /usr/local/bin/enterns"); err != nil {
-		return fmt.Errorf("could not create enterns script for guest OS: %w", err)
-	}
-
-	if err := wslPipe(profile, dist, "sh", "-c",
-		"cat > /etc/profile.d/enterns.sh"); err != nil {
-		return fmt.Errorf("could not create motd profile script for guest OS: %w", err)
-	}
-
-	if err := wslPipe(wslmotd, dist, "sh", "-c", "cat > /etc/wslmotd"); err != nil {
-		return fmt.Errorf("could not create a WSL MOTD for guest OS: %w", err)
-	}
-
 	if err := wslPipe(bootstrap, dist, "sh", "-c",
 		"cat > /root/bootstrap; chmod 755 /root/bootstrap"); err != nil {
 		return fmt.Errorf("could not create bootstrap script for guest OS: %w", err)
@@ -330,7 +347,7 @@ func launchElevate(operation string) error {
 	}
 	err := winutil.RelaunchElevatedWait()
 	if err != nil {
-		if eerr, ok := err.(*winutil.ExitCodeError); ok {
+		if eerr, ok := errors.AsType[*winutil.ExitCodeError](err); ok {
 			if eerr.Code == ErrorSuccessRebootRequired {
 				fmt.Println("Reboot is required to continue installation, please reboot at your convenience")
 				return define.ErrRelaunchSucceeded
@@ -371,7 +388,7 @@ func isMsiError(err error) bool {
 		return false
 	}
 
-	if eerr, ok := err.(*exec.ExitError); ok {
+	if eerr, ok := errors.AsType[*exec.ExitError](err); ok {
 		switch eerr.ExitCode() {
 		case 0:
 			fallthrough
@@ -515,38 +532,26 @@ func getAllWSLDistros(running bool) (map[string]struct{}, error) {
 	return all, nil
 }
 
-func isSystemdRunning(dist string, podmanSetup bool) (bool, error) {
+// isSystemdRunning checks the WSL distribution systemd status. It returns true
+// if it's running or degraded.
+// Note: this function should be used carefully: if the WSL distribution
+// is stopped it has the side effect to start it.
+func isSystemdRunning(dist string) (bool, error) {
 	cmd := wutil.NewWSLCommand("-u", "root", "-d", dist, "sh")
-	sysdpidScript := sysdpid
-	if !podmanSetup {
-		sysdpidScript = sysdpidSystemdConfig
-	}
-	cmd.Stdin = strings.NewReader(sysdpidScript + "\necho $SYSDPID\n")
-	out, err := cmd.StdoutPipe()
+	cmd.Stdin = strings.NewReader(isSystemRunning)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return false, err
-	}
-	stderr := &bytes.Buffer{}
-	cmd.Stderr = stderr
-	if err = cmd.Start(); err != nil {
-		return false, err
-	}
-	scanner := bufio.NewScanner(out)
-	result := false
-	if scanner.Scan() {
-		text := scanner.Text()
-		i, err := strconv.Atoi(text)
-		if err == nil && i > 0 {
-			result = true
+		// `systemctl is-system-running` exits non-zero for states other than
+		// "running" (e.g., "degraded", "starting"), but from a WSL point of view,
+		// systemd is considered running if the state is "running" or "degraded":
+		// https://github.com/microsoft/WSL/blob/master/doc/docs/technical-documentation/systemd.md
+		// Therefore we ignore `exitError` and parse the `out` content instead.
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			return false, err
 		}
 	}
-
-	err = cmd.Wait()
-	if err != nil {
-		return false, fmt.Errorf("command %s %v failed: %w (%s)", cmd.Path, cmd.Args[1:], err, strings.TrimSpace(stderr.String()))
-	}
-
-	return result, nil
+	state := strings.TrimSpace(string(out))
+	return state == "running" || state == "degraded", nil
 }
 
 func terminateDist(dist string) error {
@@ -567,8 +572,11 @@ func unregisterDist(dist string) error {
 	return nil
 }
 
-func isRunning(mc *vmconfigs.MachineConfig) (bool, error) {
-	dist := env.WithToolPrefix(mc.Name)
+// isRunning checks if the WSL distribution is running and, if it is, if
+// systemd is running too. It returns true if both conditions are true.
+// False otherwise.
+func isRunning(name string) (bool, error) {
+	dist := env.WithToolPrefix(name)
 	wsl, err := isWSLRunning(dist)
 	if err != nil {
 		return false, err
@@ -576,19 +584,11 @@ func isRunning(mc *vmconfigs.MachineConfig) (bool, error) {
 
 	sysd := false
 	if wsl {
-		sysd, err = isSystemdRunning(dist, mc.Capabilities.GetForwardSockets())
+		sysd, err = isSystemdRunning(dist)
 		if err != nil {
 			return false, err
 		}
 	}
 
 	return sysd, err
-}
-
-func appendSystemdConfig(dist string) error {
-	if err := wslPipe(wslSystemdConf, dist, "sh", "-c", "cat >> /etc/wsl.conf"); err != nil {
-		return fmt.Errorf("could not append systemd config to wsl.conf: %w", err)
-	}
-
-	return nil
 }

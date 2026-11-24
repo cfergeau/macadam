@@ -122,6 +122,7 @@ func (r *Runtime) hostInfo() (*define.HostInfo, error) {
 		Hostname:              host,
 		Kernel:                kv,
 		MemFree:               mi.MemFree,
+		MemAvailable:          mi.MemAvailable,
 		MemTotal:              mi.MemTotal,
 		NetworkBackend:        r.config.Network.NetworkBackend,
 		NetworkBackendInfo:    r.network.NetworkInfo(),
@@ -342,6 +343,10 @@ func (r *Runtime) GetHostDistributionInfo() define.DistributionInfo {
 		if after, ok := strings.CutPrefix(l.Text(), "VERSION_CODENAME="); ok {
 			dist.Codename = strings.Trim(after, "\"")
 		}
+	}
+	if err := l.Err(); err != nil {
+		// Not much we can do here, log a warning, no need to full fail info over this anyway.
+		logrus.Warnf("Failed to read /etc/os-release: %v", err)
 	}
 	return dist
 }

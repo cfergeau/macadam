@@ -5,11 +5,13 @@ package buildah
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -30,6 +32,7 @@ import (
 	"github.com/opencontainers/runtime-tools/generate"
 	"github.com/opencontainers/selinux/go-selinux/label"
 	"github.com/sirupsen/logrus"
+	lslog "github.com/sirupsen/logrus/hooks/slog"
 	"go.podman.io/buildah/bind"
 	"go.podman.io/buildah/copier"
 	"go.podman.io/buildah/define"
@@ -300,6 +303,9 @@ func (b *Builder) configureUIDGID(g *generate.Generator, mountPoint string, opti
 		}
 		g.AddProcessAdditionalGid(uint32(gid))
 	}
+	if options.Umask != nil {
+		g.SetProcessUmask(*options.Umask)
+	}
 
 	// Remove capabilities if not running as root except Bounding set
 	if user.UID != 0 && g.Config.Process.Capabilities != nil {
@@ -311,8 +317,22 @@ func (b *Builder) configureUIDGID(g *generate.Generator, mountPoint string, opti
 	return homeDir, nil
 }
 
-func (b *Builder) configureEnvironment(g *generate.Generator, options RunOptions, defaultEnv []string) {
+func (b *Builder) configureEnvironment(g *generate.Generator, options RunOptions, defaultEnv []string) error {
 	g.ClearProcessEnv()
+
+	conf, err := config.Default()
+	if err != nil {
+		return fmt.Errorf("failed to get container config: %w", err)
+	}
+	for _, envSpec := range conf.Containers.Env.Get() {
+		env := strings.SplitN(envSpec, "=", 2)
+		// Only pass proxy environment variables configured in containers.conf into build RUN steps.
+		// Arbitrary environment variables from containers.conf are excluded to preserve build reproducibility
+		// and avoid subtle build-to-build differences across environments.
+		if len(env) > 1 && slices.Contains(config.ProxyEnv, env[0]) {
+			g.AddProcessEnv(env[0], env[1])
+		}
+	}
 
 	if b.CommonBuildOpts.HTTPProxy {
 		for _, envSpec := range config.ProxyEnv {
@@ -328,6 +348,7 @@ func (b *Builder) configureEnvironment(g *generate.Generator, options RunOptions
 			g.AddProcessEnv(env[0], env[1])
 		}
 	}
+	return nil
 }
 
 // getNetworkInterface creates the network interface
@@ -427,9 +448,13 @@ func waitForSync(pipeR *os.File) error {
 	return err
 }
 
-func runUsingRuntime(options RunOptions, configureNetwork bool, moreCreateArgs []string, spec *specs.Spec, bundlePath, containerName string,
-	containerCreateW io.WriteCloser, containerStartR io.ReadCloser,
-) (wstatus unix.WaitStatus, err error) {
+func runUsingRuntime(ctx context.Context, options RunOptions, configureNetwork bool, moreCreateArgs []string, spec *specs.Spec, bundlePath, containerName string, containerCreateW io.WriteCloser, containerStartR io.ReadCloser) (wstatus unix.WaitStatus, err error) {
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	default:
+	}
+
 	if options.Logger == nil {
 		options.Logger = logrus.StandardLogger()
 	}
@@ -591,19 +616,17 @@ func runUsingRuntime(options RunOptions, configureNetwork bool, moreCreateArgs [
 	if err != nil {
 		return 1, fmt.Errorf("parsing pid %s as a number: %w", string(pidValue), err)
 	}
-	var stopped uint32
+	var stopped atomic.Uint32
 	var reaping sync.WaitGroup
-	reaping.Add(1)
-	go func() {
-		defer reaping.Done()
+	reaping.Go(func() {
 		var err error
 		_, err = unix.Wait4(pid, &wstatus, 0, nil)
 		if err != nil {
 			wstatus = 0
 			options.Logger.Errorf("error waiting for container child process %d: %v\n", pid, err)
 		}
-		atomic.StoreUint32(&stopped, 1)
-	}()
+		stopped.Store(1)
+	})
 
 	if configureNetwork {
 		if _, err := containerCreateW.Write([]byte{1}); err != nil {
@@ -638,11 +661,11 @@ func runUsingRuntime(options RunOptions, configureNetwork bool, moreCreateArgs [
 		return 1, fmt.Errorf("from %s starting container: %w", runtime, err)
 	}
 	defer func() {
-		if atomic.LoadUint32(&stopped) == 0 {
+		if stopped.Load() == 0 {
 			if err := kill("").Run(); err != nil {
 				options.Logger.Infof("error from %s stopping container: %v", runtime, err)
 			}
-			atomic.StoreUint32(&stopped, 1)
+			stopped.Store(1)
 		}
 	}()
 
@@ -660,12 +683,12 @@ func runUsingRuntime(options RunOptions, configureNetwork bool, moreCreateArgs [
 		now := time.Now()
 		var state specs.State
 		args = append(options.Args, "state", containerName)
-		stat := exec.Command(runtime, args...)
+		stat := exec.CommandContext(ctx, runtime, args...)
 		stat.Dir = bundlePath
 		stat.Stderr = os.Stderr
 		stateOutput, err := stat.Output()
 		if err != nil {
-			if atomic.LoadUint32(&stopped) != 0 {
+			if stopped.Load() != 0 {
 				// container exited
 				break
 			}
@@ -678,20 +701,20 @@ func runUsingRuntime(options RunOptions, configureNetwork bool, moreCreateArgs [
 		case specs.StateCreating, specs.StateCreated, specs.StateRunning:
 			// all fine
 		case specs.StateStopped:
-			atomic.StoreUint32(&stopped, 1)
+			stopped.Store(1)
 		default:
 			return 1, fmt.Errorf("container status unexpectedly changed to %q", state.Status)
 		}
-		if atomic.LoadUint32(&stopped) != 0 {
+		if stopped.Load() != 0 {
 			break
 		}
 		select {
 		case <-finishedCopy:
-			atomic.StoreUint32(&stopped, 1)
+			stopped.Store(1)
 		case <-time.After(time.Until(now.Add(100 * time.Millisecond))):
 			continue
 		}
-		if atomic.LoadUint32(&stopped) != 0 {
+		if stopped.Load() != 0 {
 			break
 		}
 	}
@@ -1078,9 +1101,13 @@ func reapStrays() {
 func runUsingRuntimeMain() {
 	var options runUsingRuntimeSubprocOptions
 	// Set logging.
+	logrus.SetOutput(io.Discard)
+	logrus.AddHook(lslog.NewHook(slog.Default(), nil))
 	if level := os.Getenv("LOGLEVEL"); level != "" {
 		if ll, err := strconv.Atoi(level); err == nil {
-			logrus.SetLevel(logrus.Level(ll))
+			ll := logrus.Level(ll)
+			logrus.SetLevel(ll)
+			slog.SetLogLoggerLevel(lslog.Level(ll).Level())
 		}
 	}
 	// Unpack our configuration.
@@ -1122,7 +1149,7 @@ func runUsingRuntimeMain() {
 	}
 
 	// Run the container, start to finish.
-	status, err := runUsingRuntime(options.Options, options.ConfigureNetwork, options.MoreCreateArgs, ospec, options.BundlePath, options.ContainerName, containerCreateW, containerStartR)
+	status, err := runUsingRuntime(context.Background(), options.Options, options.ConfigureNetwork, options.MoreCreateArgs, ospec, options.BundlePath, options.ContainerName, containerCreateW, containerStartR)
 	reapStrays()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error running container: %v\n", err)
@@ -1138,9 +1165,13 @@ func runUsingRuntimeMain() {
 	os.Exit(1)
 }
 
-func (b *Builder) runUsingRuntimeSubproc(isolation define.Isolation, options RunOptions, configureNetwork bool, networkString string,
-	moreCreateArgs []string, spec *specs.Spec, rootPath, bundlePath, containerName, buildContainerName, hostsFile, resolvFile string,
-) (err error) {
+func (b *Builder) runUsingRuntimeSubproc(ctx context.Context, isolation define.Isolation, options RunOptions, configureNetwork bool, networkString string, moreCreateArgs []string, spec *specs.Spec, rootPath, bundlePath, containerName, buildContainerName, hostsFile, resolvFile string) (err error) {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
 	// Decide which runtime to use in case it was empty.
 	ociRuntime := options.Runtime
 	if ociRuntime == "" {
@@ -1170,7 +1201,7 @@ func (b *Builder) runUsingRuntimeSubproc(isolation define.Isolation, options Run
 	if conferr != nil {
 		return fmt.Errorf("encoding configuration for %q: %w", runUsingRuntimeCommand, conferr)
 	}
-	cmd := reexec.Command(runUsingRuntimeCommand)
+	cmd := reexec.CommandContext(ctx, runUsingRuntimeCommand)
 	setPdeathsig(cmd)
 	cmd.Dir = bundlePath
 	cmd.Stdin = options.Stdin
@@ -1190,14 +1221,12 @@ func (b *Builder) runUsingRuntimeSubproc(isolation define.Isolation, options Run
 	if err != nil {
 		return fmt.Errorf("creating configuration pipe: %w", err)
 	}
-	confwg.Add(1)
-	go func() {
+	confwg.Go(func() {
 		_, conferr = io.Copy(pwriter, bytes.NewReader(config))
 		if conferr != nil {
 			conferr = fmt.Errorf("while copying configuration down pipe to child process: %w", conferr)
 		}
-		confwg.Done()
-	}()
+	})
 
 	// create network configuration pipes
 	var containerCreateR, containerCreateW fileCloser
@@ -1320,7 +1349,13 @@ func init() {
 // If this succeeds, after the command which uses the spec finishes running,
 // the caller must call b.cleanupRunMounts() on the returned runMountArtifacts
 // structure.
-func (b *Builder) setupMounts(mountPoint string, spec *specs.Spec, bundlePath string, optionMounts []specs.Mount, bindFiles map[string]string, builtinVolumes []string, compatBuiltinVolumes types.OptionalBool, volumeMounts []string, runFileMounts []string, runMountInfo runMountInfo) (*runMountArtifacts, error) {
+func (b *Builder) setupMounts(ctx context.Context, mountPoint string, spec *specs.Spec, bundlePath string, optionMounts []specs.Mount, bindFiles map[string]string, builtinVolumes []string, compatBuiltinVolumes types.OptionalBool, volumeMounts []string, runFileMounts []string, runMountInfo runMountInfo) (*runMountArtifacts, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	// Start building a new list of mounts.
 	var mounts []specs.Mount
 	haveMount := func(destination string) bool {
@@ -1378,7 +1413,7 @@ func (b *Builder) setupMounts(mountPoint string, spec *specs.Spec, bundlePath st
 		processGID: int(processGID),
 	}
 	// Get the list of mounts that are just for this Run() call.
-	runMounts, mountArtifacts, err := b.runSetupRunMounts(bundlePath, runFileMounts, runMountInfo, idMaps)
+	runMounts, mountArtifacts, err := b.runSetupRunMounts(ctx, bundlePath, runFileMounts, runMountInfo, idMaps)
 	if err != nil {
 		return nil, err
 	}
@@ -1392,7 +1427,7 @@ func (b *Builder) setupMounts(mountPoint string, spec *specs.Spec, bundlePath st
 	}()
 	// Add temporary copies of the contents of volume locations at the
 	// volume locations, unless we already have something there.
-	builtins, err := runSetupBuiltinVolumes(b.MountLabel, mountPoint, cdir, builtinVolumes, compatBuiltinVolumes, int(rootUID), int(rootGID))
+	builtins, err := runSetupBuiltinVolumes(ctx, b.MountLabel, mountPoint, cdir, builtinVolumes, compatBuiltinVolumes, int(rootUID), int(rootGID))
 	if err != nil {
 		return nil, err
 	}
@@ -1429,7 +1464,13 @@ func (b *Builder) setupMounts(mountPoint string, spec *specs.Spec, bundlePath st
 	return mountArtifacts, nil
 }
 
-func runSetupBuiltinVolumes(mountLabel, mountPoint, containerDir string, builtinVolumes []string, compatBuiltinVolumes types.OptionalBool, rootUID, rootGID int) ([]specs.Mount, error) {
+func runSetupBuiltinVolumes(ctx context.Context, mountLabel, mountPoint, containerDir string, builtinVolumes []string, compatBuiltinVolumes types.OptionalBool, rootUID, rootGID int) ([]specs.Mount, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	var mounts []specs.Mount
 	hostOwner := idtools.IDPair{UID: rootUID, GID: rootGID}
 	// Add temporary copies of the contents of volume locations at the
@@ -1437,7 +1478,7 @@ func runSetupBuiltinVolumes(mountLabel, mountPoint, containerDir string, builtin
 	for _, volume := range builtinVolumes {
 		// Make sure the volume exists in the rootfs.
 		createDirPerms := os.FileMode(0o755)
-		err := copier.Mkdir(mountPoint, filepath.Join(mountPoint, volume), copier.MkdirOptions{
+		err := copier.MkdirContext(ctx, mountPoint, filepath.Join(mountPoint, volume), copier.MkdirOptions{
 			ChownNew: &hostOwner,
 			ChmodNew: &createDirPerms,
 		})
@@ -1468,7 +1509,7 @@ func runSetupBuiltinVolumes(mountLabel, mountPoint, containerDir string, builtin
 			initializeVolume = true
 		}
 		// Read the attributes of the volume's location in the rootfs.
-		srcPath, err := copier.Eval(mountPoint, filepath.Join(mountPoint, volume), copier.EvalOptions{})
+		srcPath, err := copier.EvalContext(ctx, mountPoint, filepath.Join(mountPoint, volume), copier.EvalOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("evaluating path %q: %w", srcPath, err)
 		}
@@ -1486,7 +1527,7 @@ func runSetupBuiltinVolumes(mountLabel, mountPoint, containerDir string, builtin
 				return nil, err
 			}
 			logrus.Debugf("populating directory %q for volume %q using contents of %q", volumePath, volume, srcPath)
-			if err = extractWithTar(mountPoint, srcPath, volumePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err = extractWithTar(ctx, mountPoint, srcPath, volumePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("populating directory %q for volume %q using contents of %q: %w", volumePath, volume, srcPath, err)
 			}
 		}
@@ -1506,7 +1547,7 @@ func runSetupBuiltinVolumes(mountLabel, mountPoint, containerDir string, builtin
 // If this function succeeds, the caller must free the returned
 // runMountArtifacts by calling b.cleanupRunMounts() after the command being
 // executed with those mounts has finished.
-func (b *Builder) runSetupRunMounts(bundlePath string, mounts []string, sources runMountInfo, idMaps IDMaps) ([]specs.Mount, *runMountArtifacts, error) {
+func (b *Builder) runSetupRunMounts(ctx context.Context, bundlePath string, mounts []string, sources runMountInfo, idMaps IDMaps) ([]specs.Mount, *runMountArtifacts, error) {
 	tmpFiles := make([]string, 0, len(mounts))
 	mountImages := make([]string, 0, len(mounts))
 	intermediateMounts := make([]string, 0, len(mounts))
@@ -1601,7 +1642,7 @@ func (b *Builder) runSetupRunMounts(bundlePath string, mounts []string, sources 
 					return nil, nil, err
 				}
 			}
-			mountSpec, image, intermediateMount, overlayDir, err := b.getBindMount(tokens, sources.SystemContext, sources.ContextDir, sources.StageMountPoints, idMaps, sources.WorkDir, bundleMountsDir)
+			mountSpec, image, intermediateMount, overlayDir, err := b.getBindMount(ctx, sources.SystemContext, tokens, sources.ContextDir, sources.StageMountPoints, idMaps, sources.WorkDir, bundleMountsDir)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1628,7 +1669,7 @@ func (b *Builder) runSetupRunMounts(bundlePath string, mounts []string, sources 
 					return nil, nil, err
 				}
 			}
-			mountSpec, image, intermediateMount, overlayDir, tl, err := b.getCacheMount(tokens, sources.SystemContext, sources.StageMountPoints, idMaps, sources.WorkDir, bundleMountsDir)
+			mountSpec, image, intermediateMount, overlayDir, tl, err := b.getCacheMount(ctx, sources.SystemContext, tokens, sources.StageMountPoints, idMaps, sources.WorkDir, bundleMountsDir)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1661,12 +1702,12 @@ func (b *Builder) runSetupRunMounts(bundlePath string, mounts []string, sources 
 	return finalMounts, artifacts, nil
 }
 
-func (b *Builder) getBindMount(tokens []string, sys *types.SystemContext, contextDir string, stageMountPoints map[string]internal.StageMountDetails, idMaps IDMaps, workDir, tmpDir string) (*specs.Mount, string, string, string, error) {
+func (b *Builder) getBindMount(ctx context.Context, sys *types.SystemContext, tokens []string, contextDir string, stageMountPoints map[string]internal.StageMountDetails, idMaps IDMaps, workDir, tmpDir string) (*specs.Mount, string, string, string, error) {
 	if contextDir == "" {
 		return nil, "", "", "", errors.New("context directory for current run invocation is not configured")
 	}
 	var optionMounts []specs.Mount
-	optionMount, image, intermediateMount, overlayMount, err := volumes.GetBindMount(sys, tokens, contextDir, b.store, b.MountLabel, stageMountPoints, workDir, tmpDir)
+	optionMount, image, intermediateMount, overlayMount, err := volumes.GetBindMount(ctx, sys, tokens, contextDir, b.store, b.MountLabel, stageMountPoints, workDir, tmpDir)
 	if err != nil {
 		return nil, "", "", "", err
 	}
@@ -1734,7 +1775,7 @@ type secretMountOrEnv struct {
 }
 
 func (b *Builder) getSecretMount(tokens []string, secrets map[string]define.Secret, idMaps IDMaps, workdir string) (_ secretMountOrEnv, retErr error) {
-	errInvalidSyntax := errors.New("secret should have syntax id=id[,target=path,required=bool,mode=uint,uid=uint,gid=uint,env=dstVarName")
+	errInvalidSyntax := errors.New("secret should have syntax id=id[,target=path,required=bool,mode=uint,uid=uint,gid=uint,env=dstVarName]")
 	if len(tokens) == 0 {
 		return secretMountOrEnv{}, errInvalidSyntax
 	}
@@ -1744,50 +1785,53 @@ func (b *Builder) getSecretMount(tokens []string, secrets map[string]define.Secr
 	var mode uint32 = 0o400
 	var rv secretMountOrEnv
 	for _, val := range tokens {
-		kv := strings.SplitN(val, "=", 2)
-		switch kv[0] {
+		key, value, hasValue := strings.Cut(val, "=")
+		if !hasValue && key != "required" {
+			return secretMountOrEnv{}, errInvalidSyntax
+		}
+		switch key {
 		case "type":
 			// This is already processed
 			continue
 		case "id":
-			id = kv[1]
+			id = value
 		case "target", "dst", "destination":
-			target = kv[1]
+			target = value
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(workdir, target)
 			}
 		case "required":
 			required = true
-			if len(kv) > 1 {
+			if hasValue {
 				var err error
-				required, err = strconv.ParseBool(kv[1])
+				required, err = strconv.ParseBool(value)
 				if err != nil {
 					return secretMountOrEnv{}, errInvalidSyntax
 				}
 			}
 		case "mode":
-			mode64, err := strconv.ParseUint(kv[1], 8, 32)
+			mode64, err := strconv.ParseUint(value, 8, 32)
 			if err != nil {
 				return secretMountOrEnv{}, errInvalidSyntax
 			}
 			mode = uint32(mode64)
 		case "uid":
-			uid64, err := strconv.ParseUint(kv[1], 10, 32)
+			uid64, err := strconv.ParseUint(value, 10, 32)
 			if err != nil {
 				return secretMountOrEnv{}, errInvalidSyntax
 			}
 			uid = uint32(uid64)
 		case "gid":
-			gid64, err := strconv.ParseUint(kv[1], 10, 32)
+			gid64, err := strconv.ParseUint(value, 10, 32)
 			if err != nil {
 				return secretMountOrEnv{}, errInvalidSyntax
 			}
 			gid = uint32(gid64)
 		case "env":
-			if kv[1] == "" {
+			if value == "" {
 				return secretMountOrEnv{}, errInvalidSyntax
 			}
-			env = kv[1]
+			env = value
 		default:
 			return secretMountOrEnv{}, errInvalidSyntax
 		}
@@ -1963,38 +2007,33 @@ func (b *Builder) getSSHMount(tokens []string, count int, sshsources map[string]
 	if err != nil {
 		return nil, nil, err
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			if err := fwdAgent.Shutdown(); err != nil {
+				b.Logger.Errorf("error shutting down agent: %v", err)
+			}
+		}
+	}()
 
 	if err := relabel(filepath.Dir(hostSock), b.MountLabel, false); err != nil {
-		if shutdownErr := fwdAgent.Shutdown(); shutdownErr != nil {
-			b.Logger.Errorf("error shutting down agent: %v", shutdownErr)
-		}
 		return nil, nil, err
 	}
 	if err := relabel(hostSock, b.MountLabel, false); err != nil {
-		if shutdownErr := fwdAgent.Shutdown(); shutdownErr != nil {
-			b.Logger.Errorf("error shutting down agent: %v", shutdownErr)
-		}
 		return nil, nil, err
 	}
 	hostUID, hostGID, err := util.GetHostIDs(idMaps.uidmap, idMaps.gidmap, uid, gid)
 	if err != nil {
-		if shutdownErr := fwdAgent.Shutdown(); shutdownErr != nil {
-			b.Logger.Errorf("error shutting down agent: %v", shutdownErr)
-		}
 		return nil, nil, err
 	}
 	if err := os.Lchown(hostSock, int(hostUID), int(hostGID)); err != nil {
-		if shutdownErr := fwdAgent.Shutdown(); shutdownErr != nil {
-			b.Logger.Errorf("error shutting down agent: %v", shutdownErr)
-		}
 		return nil, nil, err
 	}
 	if err := os.Chmod(hostSock, os.FileMode(mode)); err != nil {
-		if shutdownErr := fwdAgent.Shutdown(); shutdownErr != nil {
-			b.Logger.Errorf("error shutting down agent: %v", shutdownErr)
-		}
 		return nil, nil, err
 	}
+
+	succeeded = true
 	newMount := specs.Mount{
 		Destination: target,
 		Type:        define.TypeBind,
@@ -2078,7 +2117,13 @@ func mapContainerNameToHostname(containerName string) string {
 
 // createMountTargets creates empty files or directories that are used as
 // targets for mounts in the spec, and makes a note of what it created.
-func (b *Builder) createMountTargets(spec *specs.Spec) ([]copier.ConditionalRemovePath, error) {
+func (b *Builder) createMountTargets(ctx context.Context, spec *specs.Spec) ([]copier.ConditionalRemovePath, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	// Avoid anything weird happening, just in case.
 	if spec == nil || spec.Root == nil {
 		return nil, nil
@@ -2169,7 +2214,7 @@ func (b *Builder) createMountTargets(spec *specs.Spec) ([]copier.ConditionalRemo
 	if len(targets.Paths) == 0 {
 		return nil, nil
 	}
-	created, noted, err := copier.Ensure(rootfsPath, rootfsPath, targets)
+	created, noted, err := copier.EnsureContext(ctx, rootfsPath, rootfsPath, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -2249,8 +2294,7 @@ func exitCodeFromError(err error) (int32, bool) {
 	if err == nil {
 		return 0, true
 	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		return int32(ee.ExitCode()), true
 	}
 	return 0, false

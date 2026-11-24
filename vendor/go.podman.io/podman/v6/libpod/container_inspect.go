@@ -77,8 +77,6 @@ func (c *Container) getContainerInspectData(size bool, driverData *define.Driver
 	var path string
 	if len(args) > 0 {
 		path = args[0]
-	}
-	if len(args) > 1 {
 		args = args[1:]
 	}
 
@@ -170,6 +168,8 @@ func (c *Container) getContainerInspectData(size bool, driverData *define.Driver
 		Dependencies:            c.Dependencies(),
 		IsInfra:                 c.IsInfra(),
 		IsService:               c.IsService(),
+		IsInitCtr:               c.IsInitCtr(),
+		InitContainerType:       c.config.InitContainerType,
 		KubeExitCodePropagation: config.KubeExitCodePropagation.String(),
 		LockNumber:              c.lock.ID(),
 		UseImageHosts:           c.config.UseImageHosts,
@@ -464,7 +464,7 @@ func (c *Container) generateInspectContainerConfig(spec *spec.Spec) *define.Insp
 	ctrConfig.SdNotifyMode = c.config.SdNotifyMode
 	ctrConfig.SdNotifySocket = c.config.SdNotifySocket
 
-	// Exosed ports consists of all exposed ports and all port mappings for
+	// Exposed ports consists of all exposed ports and all port mappings for
 	// this container. It does *NOT* follow to another container if we share
 	// the network namespace.
 	exposedPorts := make(map[string]struct{})
@@ -625,12 +625,6 @@ func (c *Container) generateInspectContainerHostConfig(ctrSpec *spec.Spec, named
 			hostConfig.Ulimits = append(hostConfig.Ulimits, newLimit)
 		}
 	}
-
-	// Terminal size
-	// We can't actually get this for now...
-	// So default to something sane.
-	// TODO: Populate this.
-	hostConfig.ConsoleSize = []uint{0, 0}
 
 	return hostConfig, nil
 }

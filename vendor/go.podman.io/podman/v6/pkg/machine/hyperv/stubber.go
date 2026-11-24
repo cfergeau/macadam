@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Microsoft/go-winio"
@@ -32,6 +33,7 @@ import (
 	"go.podman.io/podman/v6/pkg/machine/ignition"
 	"go.podman.io/podman/v6/pkg/machine/vmconfigs"
 	"go.podman.io/podman/v6/pkg/machine/windows"
+	syswindows "golang.org/x/sys/windows"
 )
 
 type HyperVStubber struct {
@@ -79,7 +81,7 @@ func (h HyperVStubber) CreateVM(opts define.CreateVMOpts, mc *vmconfigs.MachineC
 	callbackFuncs := machine.CleanUp()
 	defer callbackFuncs.CleanIfErr(&err)
 	callbackFuncs.Add(createErrorLogCallback(&err))
-	go callbackFuncs.CleanOnSignal()
+	go callbackFuncs.CleanOnSignal(false)
 
 	hwConfig := hypervctl.HardwareConfig{
 		CPUs:     uint16(mc.Resources.CPUs),
@@ -151,7 +153,7 @@ func (h HyperVStubber) CreateVM(opts define.CreateVMOpts, mc *vmconfigs.MachineC
 			}
 
 			if err := vsock.RemoveAllHVSockRegistryEntries(); err != nil {
-				return fmt.Errorf("unable to remove hvsock registry entries: %q", err)
+				return fmt.Errorf("unable to remove hvsock registry entries: %w", err)
 			}
 
 			return nil
@@ -202,8 +204,8 @@ func (h HyperVStubber) CreateVM(opts define.CreateVMOpts, mc *vmconfigs.MachineC
 		}
 
 		builder.WithUnit(ignition.Unit{
-			Contents: ignition.StrToPtr(netUnitFile),
-			Enabled:  ignition.BoolToPtr(true),
+			Contents: new(netUnitFile),
+			Enabled:  new(true),
 			Name:     "vsock-network.service",
 		})
 
@@ -216,7 +218,7 @@ func (h HyperVStubber) CreateVM(opts define.CreateVMOpts, mc *vmconfigs.MachineC
 				Contents: ignition.Resource{
 					Source: ignition.EncodeDataURLPtr(hutil.HyperVVsockNMConnection),
 				},
-				Mode: ignition.IntToPtr(0o600),
+				Mode: new(0o600),
 			},
 		})
 	}
@@ -251,6 +253,12 @@ func (h HyperVStubber) Exists(name string) (*bool, error) {
 
 	vmm := hypervctl.NewVirtualMachineManager()
 	exists, _, err := vmm.GetMachineExists(name)
+	if errors.Is(err, hypervctl.ErrHyperVNamespaceMissing) {
+		// Hyper-V services are turned off,
+		// return `false`.
+		exists := false
+		return &exists, nil //nolint:nilerr
+	}
 	return &exists, err
 }
 
@@ -258,8 +266,125 @@ func (h HyperVStubber) MountType() vmconfigs.VolumeMountType {
 	return vmconfigs.NineP
 }
 
-func (h HyperVStubber) MountVolumesToVM(_ *vmconfigs.MachineConfig, _ bool) error {
-	return nil
+func (h HyperVStubber) MountVolumesToVM(mc *vmconfigs.MachineConfig, _ bool) error {
+	var (
+		err        error
+		executable string
+	)
+	callbackFuncs := machine.CleanUp()
+	defer callbackFuncs.CleanIfErr(&err)
+	go callbackFuncs.CleanOnSignal(true)
+
+	if len(mc.Mounts) == 0 {
+		return nil
+	}
+
+	var (
+		dirs       *define.MachineDirs
+		gvproxyPID int
+	)
+	dirs, err = env.GetMachineDirs(h.VMType())
+	if err != nil {
+		return err
+	}
+	// If user mode networking is enabled, we need to get the GvProxy PID
+	// to pass to the 9p server.
+	// If cloud-init is enabled, we do not need to pass the GvProxy PID to the 9p server.
+	if !mc.CloudInit && mc.HyperVHypervisor.UserModeNetworking {
+
+		// GvProxy PID file path is now derived
+		gvproxyPIDFile, err := machine.GetGVProxyPIDFile(mc, dirs)
+		if err != nil {
+			return err
+		}
+		gvproxyPID, err = gvproxyPIDFile.ReadPIDFrom()
+		if err != nil {
+			return err
+		}
+	}
+
+	executable, err = os.Executable()
+	if err != nil {
+		return err
+	}
+	// Start the 9p server in the background
+	p9ServerArgs := []string{}
+	if logrus.IsLevelEnabled(logrus.DebugLevel) {
+		p9ServerArgs = append(p9ServerArgs, "--log-level=debug")
+	}
+	p9ServerArgs = append(p9ServerArgs, "machine", "server9p")
+
+	for _, mount := range mc.Mounts {
+		if mount.VSockNumber == nil {
+			return fmt.Errorf("mount %s has no vsock port defined", mount.Source)
+		}
+		p9ServerArgs = append(p9ServerArgs, "--serve", fmt.Sprintf("%s:%s", mount.Source, winio.VsockServiceID(uint32(*mount.VSockNumber)).String()))
+	}
+	if gvproxyPID > 0 {
+		p9ServerArgs = append(p9ServerArgs, fmt.Sprintf("%d", gvproxyPID))
+	}
+
+	logrus.Debugf("Going to start 9p server using command: %s %v", executable, p9ServerArgs)
+
+	fsCmd := exec.Command(executable, p9ServerArgs...)
+	// Set SysProcAttr CREATE_NO_WINDOW or
+	// the server9p process will be killed
+	// when the parent window is closed
+	fsCmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: syswindows.CREATE_NO_WINDOW,
+	}
+
+	if logrus.IsLevelEnabled(logrus.DebugLevel) {
+		log, err := logCommandToFile(fsCmd, fmt.Sprintf("machine-server9p-%s.log", mc.Name))
+		if err != nil {
+			return err
+		}
+		defer log.Close()
+	}
+
+	err = fsCmd.Start()
+	if err != nil {
+		return fmt.Errorf("unable to start 9p server: %w", err)
+	}
+
+	server9pPID := fsCmd.Process.Pid
+	logrus.Infof("Started 9p server as PID %d", server9pPID)
+
+	// Register an immediate cleanup that kills by PID in case anything
+	// below fails before StopServer9p becomes usable (PID file not yet written).
+	killServer9p := func() error {
+		if p, err := os.FindProcess(server9pPID); err == nil {
+			if err := p.Kill(); err != nil {
+				logrus.Warnf("Failed to kill server9p process %d: %v", server9pPID, err)
+			}
+		}
+		return nil
+	}
+	callbackFuncs.Add(killServer9p)
+
+	// Note: To keep compatibility with upstream podman, when using ignition, no callback is needed to stop the 9p server, because it will stop when
+	// gvproxy stops. When using cloud-init, we need to store the PID file to clean up on VM stop.
+	if mc.CloudInit {
+		// Store the PID file for cleanup on stop
+		serverPIDFile, err := machine.GetServer9pPIDFile(mc, dirs)
+		if err != nil {
+			return fmt.Errorf("unable to get server9p PID file: %w", err)
+		}
+		if err := os.WriteFile(serverPIDFile.GetPath(), []byte(fmt.Sprintf("%d", server9pPID)), 0o644); err != nil {
+			return fmt.Errorf("unable to write server9p PID file: %w", err)
+		}
+		cleanupPIDFile := func() error {
+			if err := serverPIDFile.Delete(); err != nil {
+				logrus.Warnf("Failed to clean up server9p PID file: %v", err)
+			}
+			return nil
+		}
+		callbackFuncs.Add(cleanupPIDFile)
+	}
+
+	// Finalize starting shares after we are confident gvproxy is still alive.
+	err = startShares(mc)
+	return err
 }
 
 func (h HyperVStubber) Remove(mc *vmconfigs.MachineConfig) ([]string, func() error, error) {
@@ -562,7 +687,7 @@ func (h HyperVStubber) StartVM(mc *vmconfigs.MachineConfig) (func() error, func(
 	callbackFuncs := machine.CleanUp()
 	defer callbackFuncs.CleanIfErr(&err)
 	callbackFuncs.Add(createErrorLogCallback(&err))
-	go callbackFuncs.CleanOnSignal()
+	go callbackFuncs.CleanOnSignal(true)
 
 	if mc.IsFirstBoot() && !mc.CloudInit {
 		// this is added because if the machine does not start
@@ -682,7 +807,7 @@ func (h HyperVStubber) StopHostNetworking(mc *vmconfigs.MachineConfig, vmType de
 	err := machine.StopWinProxy(mc.Name, vmType)
 	// in podman 4, this was a "soft" error; keeping behavior as such
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not stop API forwarding service (win-sshproxy.exe): %s\n", err.Error())
+		fmt.Fprintf(os.Stderr, "Could not stop API forwarding service (win-sshproxy.exe): %v\n", err)
 	}
 
 	return nil
@@ -802,116 +927,7 @@ func (h HyperVStubber) PrepareIgnition(mc *vmconfigs.MachineConfig, _ *ignition.
 }
 
 func (h HyperVStubber) PostStartNetworking(mc *vmconfigs.MachineConfig, _ bool) error {
-	var (
-		err        error
-		executable string
-	)
-	callbackFuncs := machine.CleanUp()
-	defer callbackFuncs.CleanIfErr(&err)
-	go callbackFuncs.CleanOnSignal()
-
-	if len(mc.Mounts) == 0 {
-		return nil
-	}
-
-	var (
-		dirs       *define.MachineDirs
-		gvproxyPID int
-	)
-	dirs, err = env.GetMachineDirs(h.VMType())
-	if err != nil {
-		return err
-	}
-	// If user mode networking is enabled, we need to get the GvProxy PID
-	// to pass to the 9p server.
-	// If cloud-init is enabled, we do not need to pass the GvProxy PID to the 9p server.
-	if !mc.CloudInit && mc.HyperVHypervisor.UserModeNetworking {
-		// GvProxy PID file path is now derived
-		gvproxyPIDFile, err := machine.GetGVProxyPIDFile(mc, dirs)
-		if err != nil {
-			return err
-		}
-		gvproxyPID, err = gvproxyPIDFile.ReadPIDFrom()
-		if err != nil {
-			return err
-		}
-	}
-
-	executable, err = os.Executable()
-	if err != nil {
-		return err
-	}
-	// Start the 9p server in the background
-	p9ServerArgs := []string{}
-	if logrus.IsLevelEnabled(logrus.DebugLevel) {
-		p9ServerArgs = append(p9ServerArgs, "--log-level=debug")
-	}
-	p9ServerArgs = append(p9ServerArgs, "machine", "server9p")
-
-	for _, mount := range mc.Mounts {
-		if mount.VSockNumber == nil {
-			return fmt.Errorf("mount %s has no vsock port defined", mount.Source)
-		}
-		p9ServerArgs = append(p9ServerArgs, "--serve", fmt.Sprintf("%s:%s", mount.Source, winio.VsockServiceID(uint32(*mount.VSockNumber)).String()))
-	}
-	if gvproxyPID > 0 {
-		p9ServerArgs = append(p9ServerArgs, fmt.Sprintf("%d", gvproxyPID))
-	}
-
-	logrus.Debugf("Going to start 9p server using command: %s %v", executable, p9ServerArgs)
-
-	fsCmd := exec.Command(executable, p9ServerArgs...)
-
-	if logrus.IsLevelEnabled(logrus.DebugLevel) {
-		log, err := logCommandToFile(fsCmd, fmt.Sprintf("machine-server9p-%s.log", mc.Name))
-		if err != nil {
-			return err
-		}
-		defer log.Close()
-	}
-
-	err = fsCmd.Start()
-	if err != nil {
-		return fmt.Errorf("unable to start 9p server: %v", err)
-	}
-	server9pPID := fsCmd.Process.Pid
-	logrus.Infof("Started 9p server as PID %d", server9pPID)
-
-	// Register an immediate cleanup that kills by PID in case anything
-	// below fails before StopServer9p becomes usable (PID file not yet written).
-	killServer9p := func() error {
-		if p, err := os.FindProcess(server9pPID); err == nil {
-			if err := p.Kill(); err != nil {
-				logrus.Warnf("Failed to kill server9p process %d: %v", server9pPID, err)
-			}
-		}
-		return nil
-	}
-	callbackFuncs.Add(killServer9p)
-
-	// Note: To keep compatibility with upstream podman, when using ignition, no callback is needed to stop the 9p server, because it will stop when
-	// gvproxy stops. When using cloud-init, we need to store the PID file to clean up on VM stop.
-	if mc.CloudInit {
-		// Store the PID file for cleanup on stop
-		serverPIDFile, err := machine.GetServer9pPIDFile(mc, dirs)
-		if err != nil {
-			return fmt.Errorf("unable to get server9p PID file: %w", err)
-		}
-		if err := os.WriteFile(serverPIDFile.GetPath(), []byte(fmt.Sprintf("%d", server9pPID)), 0o644); err != nil {
-			return fmt.Errorf("unable to write server9p PID file: %w", err)
-		}
-		cleanupPIDFile := func() error {
-			if err := serverPIDFile.Delete(); err != nil {
-				logrus.Warnf("Failed to clean up server9p PID file: %v", err)
-			}
-			return nil
-		}
-		callbackFuncs.Add(cleanupPIDFile)
-	}
-
-	// Finalize starting shares after we are confident gvproxy is still alive.
-	err = startShares(mc)
-	return err
+	return nil
 }
 
 func (h HyperVStubber) UpdateSSHPort(_ *vmconfigs.MachineConfig, _ int) error {
@@ -928,7 +944,7 @@ func resizeDisk(newSize strongunits.GiB, imagePath *define.VMFile) error {
 	resize.Stderr = os.Stderr
 	resize.Env = append(os.Environ(), "IMAGE_PATH="+imagePath.GetPath())
 	if err := resize.Run(); err != nil {
-		return fmt.Errorf("resizing image: %q", err)
+		return fmt.Errorf("resizing image: %w", err)
 	}
 	return nil
 }

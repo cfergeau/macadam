@@ -47,6 +47,7 @@ type HostInfo struct {
 	Kernel             string            `json:"kernel"`
 	LogDriver          string            `json:"logDriver"`
 	MemFree            int64             `json:"memFree"`
+	MemAvailable       int64             `json:"memAvailable"`
 	MemTotal           int64             `json:"memTotal"`
 	NetworkBackend     string            `json:"networkBackend"`
 	NetworkBackendInfo types.NetworkInfo `json:"networkBackendInfo"`
@@ -117,10 +118,11 @@ type ConmonInfo struct {
 // OCIRuntimeInfo describes the runtime (crun or runc) being
 // used with podman
 type OCIRuntimeInfo struct {
-	Name    string `json:"name"`
-	Package string `json:"package"`
-	Path    string `json:"path"`
-	Version string `json:"version"`
+	Name     string `json:"name"`
+	Package  string `json:"package"`
+	Path     string `json:"path"`
+	Version  string `json:"version"`
+	Features string `json:"features,omitempty"`
 }
 
 // StoreInfo describes the container storage and its

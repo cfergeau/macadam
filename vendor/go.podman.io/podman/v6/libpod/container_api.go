@@ -42,7 +42,7 @@ func (c *Container) Init(ctx context.Context, recursive bool) error {
 	return c.initUnlocked(ctx, recursive)
 }
 
-func (c *Container) initUnlocked(ctx context.Context, recursive bool) error {
+func (c *Container) initUnlocked(ctx context.Context, recursive bool) (retErr error) {
 	if !c.ensureState(define.ContainerStateConfigured, define.ContainerStateStopped, define.ContainerStateExited) {
 		return fmt.Errorf("container %s has already been created in runtime: %w", c.ID(), define.ErrCtrStateInvalid)
 	}
@@ -57,10 +57,15 @@ func (c *Container) initUnlocked(ctx context.Context, recursive bool) error {
 		}
 	}
 
-	if err := c.prepare(); err != nil {
-		if err2 := c.cleanup(ctx); err2 != nil {
-			logrus.Errorf("Cleaning up container %s: %v", c.ID(), err2)
+	defer func() {
+		if retErr != nil {
+			if err := c.cleanup(ctx); err != nil {
+				logrus.Errorf("Cleaning up container %s: %v", c.ID(), err)
+			}
 		}
+	}()
+
+	if err := c.prepare(ctx); err != nil {
 		return err
 	}
 
@@ -141,6 +146,10 @@ func (c *Container) Update(updateOptions *entities.ContainerUpdateOptions) error
 		return err
 	}
 	if changedStartupHealthCheck {
+		// Same restriction as on container creation, see validate().
+		if !startupHealthCheckConfig.IsNil() && c.config.HealthCheckConfig == nil {
+			return fmt.Errorf("cannot set a startup healthcheck when there is no regular healthcheck: %w", define.ErrInvalidArg)
+		}
 		if err := c.updateHealthCheck(
 			startupHealthCheckConfig,
 			&StartupHealthCheckConfig{StartupHealthCheck: c.config.StartupHealthCheckConfig},
@@ -414,17 +423,21 @@ func (c *Container) HTTPAttach(r *http.Request, w http.ResponseWriter, streams *
 			return err
 		}
 	}
-	// For Docker compatibility, we need to re-initialize containers in these states.
-	if c.ensureState(define.ContainerStateConfigured, define.ContainerStateExited, define.ContainerStateStopped) {
-		if err := c.initUnlocked(r.Context(), c.config.Pod != ""); err != nil {
-			return fmt.Errorf("preparing container %s for attach: %w", c.ID(), err)
-		}
-	} else if !c.ensureState(define.ContainerStateCreated, define.ContainerStateRunning) {
-		return fmt.Errorf("can only attach to created or running containers - currently in state %s: %w", c.state.State.String(), define.ErrCtrStateInvalid)
-	}
-
 	if !streamAttach && !streamLogs {
 		return fmt.Errorf("must specify at least one of stream or logs: %w", define.ErrInvalidArg)
+	}
+
+	// A streaming attach requires conmon's attach socket. Initialize configured
+	// containers so clients can attach before starting them. Logs-only requests
+	// must not alter the container state.
+	if streamAttach {
+		if c.ensureState(define.ContainerStateConfigured, define.ContainerStateExited, define.ContainerStateStopped) {
+			if err := c.initUnlocked(r.Context(), c.config.Pod != ""); err != nil {
+				return fmt.Errorf("preparing container %s for attach: %w", c.ID(), err)
+			}
+		} else if !c.ensureState(define.ContainerStateCreated, define.ContainerStateRunning) {
+			return fmt.Errorf("can only attach to created or running containers - currently in state %s: %w", c.state.State.String(), define.ErrCtrStateInvalid)
+		}
 	}
 
 	// We are NOT holding the lock for the duration of the function.
@@ -1133,7 +1146,7 @@ func (c *Container) ShouldStartOnBoot() bool {
 
 // CopyFromArchive copies the contents from the specified tarStream to path
 // *inside* the container.
-func (c *Container) CopyFromArchive(_ context.Context, containerPath string, chown, noOverwriteDirNonDir bool, rename map[string]string, tarStream io.Reader) (func() error, error) {
+func (c *Container) CopyFromArchive(ctx context.Context, containerPath string, chown, noOverwriteDirNonDir bool, rename map[string]string, tarStream io.Reader) (func() error, error) {
 	if !c.batched {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -1143,12 +1156,12 @@ func (c *Container) CopyFromArchive(_ context.Context, containerPath string, cho
 		}
 	}
 
-	return c.copyFromArchive(containerPath, chown, noOverwriteDirNonDir, rename, tarStream)
+	return c.copyFromArchive(ctx, containerPath, chown, noOverwriteDirNonDir, rename, tarStream)
 }
 
 // CopyToArchive copies the contents from the specified path *inside* the
 // container to the tarStream.
-func (c *Container) CopyToArchive(_ context.Context, containerPath string, tarStream io.Writer) (func() error, error) {
+func (c *Container) CopyToArchive(ctx context.Context, containerPath string, tarStream io.Writer) (func() error, error) {
 	if !c.batched {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -1158,11 +1171,11 @@ func (c *Container) CopyToArchive(_ context.Context, containerPath string, tarSt
 		}
 	}
 
-	return c.copyToArchive(containerPath, tarStream)
+	return c.copyToArchive(ctx, containerPath, tarStream)
 }
 
 // Stat the specified path *inside* the container and return a file info.
-func (c *Container) Stat(_ context.Context, containerPath string) (*define.FileInfo, error) {
+func (c *Container) Stat(ctx context.Context, containerPath string) (*define.FileInfo, error) {
 	if !c.batched {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -1188,7 +1201,8 @@ func (c *Container) Stat(_ context.Context, containerPath string) (*define.FileI
 		}()
 	}
 
-	info, _, _, err := c.stat(mountPoint, containerPath)
+	info, resolved, err := c.stat(ctx, mountPoint, containerPath)
+	resolved.close()
 	return info, err
 }
 

@@ -2,15 +2,15 @@ package shim
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-multierror"
@@ -85,7 +85,10 @@ func Init(opts machineDefine.InitOptions, mp vmconfigs.VMProvider) error {
 			callbackFuncs.CleanIfErr(&err)
 		}
 	}()
-	go callbackFuncs.CleanOnSignal()
+	// The following goroutine will block waiting
+	// for a termination signal. If no signal is received
+	// the routine is aborted when the main goroutine terminates.
+	go callbackFuncs.CleanOnSignal(false)
 
 	dirs, err := env.GetMachineDirs(mp.VMType())
 	if err != nil {
@@ -250,7 +253,6 @@ func Init(opts machineDefine.InitOptions, mp vmconfigs.VMProvider) error {
 		// copy it into the conf dir
 		if len(opts.IgnitionPath) > 0 {
 			err = ignBuilder.BuildWithIgnitionFile(opts.IgnitionPath)
-
 			if err != nil {
 				return err
 			}
@@ -279,9 +281,9 @@ func Init(opts machineDefine.InitOptions, mp vmconfigs.VMProvider) error {
 		}
 
 		readyUnit := ignition.Unit{
-			Enabled:  ignition.BoolToPtr(true),
+			Enabled:  new(true),
 			Name:     "ready.service",
-			Contents: ignition.StrToPtr(readyUnitFile),
+			Contents: new(readyUnitFile),
 		}
 		ignBuilder.WithUnit(readyUnit)
 	}
@@ -293,10 +295,20 @@ func Init(opts machineDefine.InitOptions, mp vmconfigs.VMProvider) error {
 	if err != nil {
 		return err
 	}
+	rmVM := func() error {
+		if err == nil {
+			return nil
+		}
+		if _, rm, _ := mp.Remove(mc); rm != nil {
+			return rm()
+		}
+		return nil
+	}
+	callbackFuncs.Add(rmVM)
 
-	// TODO AddSSHConnectionToPodmanSocket could take an machineconfig instead
 	if mc.Capabilities.GetForwardSockets() {
-		if err := connection.AddSSHConnectionsToPodmanSocket(mc.HostUser.UID, mc.SSH.Port, mc.SSH.IdentityPath, mc.Name, mc.SSH.RemoteUsername, opts); err != nil {
+		// TODO AddSSHConnectionToPodmanSocket could take an machineconfig instead
+		if err = connection.AddSSHConnectionsToPodmanSocket(mc.HostUser.UID, mc.SSH.Port, mc.SSH.IdentityPath, mc.Name, mc.SSH.RemoteUsername, opts); err != nil {
 			return err
 		}
 
@@ -480,6 +492,39 @@ func Stop(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, hardStop bool) e
 	return stopLocked(mc, mp, dirs, hardStop)
 }
 
+// StopThenStart stops and starts the machine while holding its lock.
+func StopThenStart(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, hardStop bool, opts machine.StartOptions, updateSystemConn *bool) error {
+	dirs, err := env.GetMachineDirs(mp.VMType())
+	if err != nil {
+		return err
+	}
+	mc.Lock()
+	defer mc.Unlock()
+	err = mc.Refresh()
+	if err != nil {
+		err = fmt.Errorf("reload config: %w", err)
+		return err
+	}
+
+	err = stopLocked(mc, mp, dirs, hardStop)
+	if err != nil {
+		return err
+	}
+
+	err = mc.Refresh()
+	if err != nil {
+		err = fmt.Errorf("reload config: %w", err)
+		return err
+	}
+
+	callbackFuncs := machine.CleanUp()
+	defer callbackFuncs.CleanIfErr(&err)
+	go callbackFuncs.CleanOnSignal(opts.Quiet)
+
+	err = startLocked(mc, mp, dirs, opts, updateSystemConn, &callbackFuncs)
+	return err
+}
+
 // stopLocked stops the machine and expects the caller to hold the machine's lock.
 func stopLocked(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, dirs *machineDefine.MachineDirs, hardStop bool) error {
 	state, err := mp.State(mc, false)
@@ -527,23 +572,56 @@ func stopLocked(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, dirs *mach
 }
 
 func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.StartOptions, updateSystemConn *bool) error {
-	var updateDefaultConnection bool
-
-	defaultBackoff := 500 * time.Millisecond
-	maxBackoffs := 6
-	signalChanClosed := false
-
 	dirs, err := env.GetMachineDirs(mp.VMType())
 	if err != nil {
 		return err
 	}
+
+	callbackFuncs := machine.CleanUp()
+	defer callbackFuncs.CleanIfErr(&err)
+	// The following goroutine will block waiting
+	// for a termination signal. If no signal is received
+	// the routine is aborted when the main goroutine terminates.
+	go callbackFuncs.CleanOnSignal(opts.Quiet)
+
 	if !opts.ReExec {
 		mc.Lock()
-		defer mc.Unlock()
+		// Use sync.Once to ensure that `mc.Unlock()` is called
+		// only once.
+		// Otherwise, when errors occur, it's called twice and panics:
+		//   - defer mcunlock()
+		//   - defer callbackFuncs.CleanIfErr()
+		var mcUnlockOnce sync.Once
+		mcunlock := func() error { //nolint: unparam
+			mcUnlockOnce.Do(func() {
+				logrus.Debug("unlocking machine config")
+				mc.Unlock()
+			})
+			return nil
+		}
+		callbackFuncs.Add(mcunlock)
+		// callbackFuncs are invoked when errors occurs or term signals
+		// are received. Thus we need to defer mcunlock for when Start()
+		// completes successfully
+		defer func() { _ = mcunlock() }()
 	}
-	if err := mc.Refresh(); err != nil {
-		return fmt.Errorf("reload config: %w", err)
+
+	err = mc.Refresh()
+	if err != nil {
+		err = fmt.Errorf("reload config: %w", err)
+		return err
 	}
+
+	err = startLocked(mc, mp, dirs, opts, updateSystemConn, &callbackFuncs)
+	return err
+}
+
+// startLocked starts the machine and expects the caller to hold the machine's lock.
+func startLocked(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, dirs *machineDefine.MachineDirs, opts machine.StartOptions, updateSystemConn *bool, callbackFuncs *machine.CleanupCallback) error {
+	var updateDefaultConnection bool
+
+	defaultBackoff := 500 * time.Millisecond
+	maxBackoffs := 6
 
 	connName := mc.Name
 	if mc.HostUser.Rootful {
@@ -554,6 +632,18 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 		return err
 	}
 
+	// Fix incorrect starting state in case of crash during start
+	// (e.g., hard process termination where deferred cleanup cannot execute)
+	if mc.Starting {
+		state, err := mp.State(mc, false)
+		if err == nil && (state == machineDefine.Stopped || state == machineDefine.Running) {
+			mc.Starting = false
+			if writeErr := mc.Write(); writeErr != nil {
+				logrus.Warnf("Failed to clear stale Starting state: %v", writeErr)
+			}
+		}
+	}
+
 	// Don't check if provider supports parallel running machines
 	if mp.RequireExclusiveActive() {
 		startLock, err := lock.GetMachineStartLock()
@@ -561,7 +651,21 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 			return err
 		}
 		startLock.Lock()
-		defer startLock.Unlock()
+		// Use sync.Once to ensure that `startLock.Unlock()` is called
+		// only once.
+		// Otherwise, when errors occur, it's called twice and panics:
+		//   - defer startLockUnlock()
+		//   - defer callbackFuncs.CleanIfErr()
+		var startLockOnce sync.Once
+		startLockUnlock := func() error { //nolint: unparam
+			startLockOnce.Do(startLock.Unlock)
+			return nil
+		}
+		callbackFuncs.Add(startLockUnlock)
+		// callbackFuncs are invoked when errors occurs or term signals
+		// are received. Thus we need to defer startLockUnlock for when
+		// Start() completes successfully
+		defer func() { _ = startLockUnlock() }()
 
 		if err := checkExclusiveActiveVM(mp, mc); err != nil {
 			return err
@@ -603,42 +707,27 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 		}
 	}
 
-	// if the machine cannot continue starting due to a signal, ensure the state
-	// reflects the machine is no longer starting
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
-	go func() {
-		sig, ok := <-signalChan
-		if ok {
-			mc.Starting = false
-			logrus.Error("signal received when starting the machine: ", sig)
-
-			if err := mc.Write(); err != nil {
-				logrus.Error(err)
-			}
-
-			os.Exit(1)
-		}
-	}()
-
 	// Set starting to true
 	mc.Starting = true
-	if err := mc.Write(); err != nil {
+	if err = mc.Write(); err != nil {
+		mc.Starting = false
 		logrus.Error(err)
 	}
 
 	// Set starting to false on exit
-	defer func() {
+	startingFalse := func() error {
 		mc.Starting = false
-		if err := mc.Write(); err != nil {
-			logrus.Error(err)
+		if writeErr := mc.Write(); writeErr != nil {
+			logrus.Error("Error writing machine starting state to false: ", writeErr)
+			return writeErr
 		}
-
-		if !signalChanClosed {
-			signal.Stop(signalChan)
-			close(signalChan)
-		}
-	}()
+		return nil
+	}
+	callbackFuncs.Add(startingFalse)
+	// callbackFuncs are invoked when errors occurs or term signals
+	// are received. Thus we need to defer startingFalse for when
+	// Start() completes successfully
+	defer func() { _ = startingFalse() }()
 
 	gvproxyPidFile, err := machine.GetGVProxyPIDFile(mc, dirs)
 	if err != nil {
@@ -646,46 +735,64 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 	}
 
 	// start gvproxy and set up the API socket forwarding
-	forwardSocketPath, forwardingState, err := startNetworking(mc, mp)
+	forwardSocketPath, forwardingState, gvProxyNotifier, err := startNetworking(mc, mp)
 	if err != nil {
 		return err
 	}
 
-	callBackFuncs := machine.CleanUp()
-	defer callBackFuncs.CleanIfErr(&err)
-	go callBackFuncs.CleanOnSignal()
-
-	// Clean up gvproxy if start fails
-	cleanGV := func() error {
-		return machine.CleanupGVProxy(*gvproxyPidFile)
+	// Stop gvproxy if Start() fails or termination signal is received
+	cleanGv := func() error {
+		if cleanGvErr := machine.CleanupGVProxy(*gvproxyPidFile); cleanGvErr != nil {
+			return fmt.Errorf("unable to clean up gvproxy: %w", cleanGvErr)
+		}
+		return nil
 	}
-	callBackFuncs.Add(cleanGV)
+	callbackFuncs.Add(cleanGv)
+
+	// Wait for gvproxy to signal readiness via the notification socket.
+	if gvProxyNotifier != nil {
+		notifyCtx, notifyCancel := context.WithCancel(context.Background())
+		go gvProxyNotifier.Start(notifyCtx)
+		defer func() {
+			notifyCancel()
+			gvProxyNotifier.Close()
+		}()
+
+		gvProxyReadyCtx, gvProxyReadyCancel := context.WithTimeout(context.Background(), machine.GvProxyReadyTimeout)
+		defer gvProxyReadyCancel()
+		if err := gvProxyNotifier.WaitReady(gvProxyReadyCtx); err != nil {
+			return fmt.Errorf("waiting for gvproxy readiness: %w", err)
+		}
+		logrus.Debug("gvproxy ready notification received")
+	}
 
 	// if there are generic things that need to be done, a preStart function could be added here
 	// should it be extensive
 
-	// releaseFunc is if the provider starts a vm using a go command
-	// and we still need control of it while it is booting until the ready
-	// socket is tripped
-	releaseCmd, WaitForReady, err := mp.StartVM(mc)
+	// StartVM spawns the VM process and returns two callback functions:
+	// - releaseCmd: releases any resource associated with the VM
+	//               Cmd.Process (typically cmd.Process.Release())
+	// - waitForReady: waits until the VM process is ready and returns an
+	//                 error it fails to start
+	releaseCmd, waitForReady, err := mp.StartVM(mc)
 	if err != nil {
 		return err
 	}
-
-	if mc.Capabilities.GetHasReadyUnit() {
-		if WaitForReady == nil {
-			return errors.New("no valid wait function returned")
-		}
-
-		if err := WaitForReady(); err != nil {
-			return err
-		}
+	if releaseCmd != nil { // some providers can return nil here (hyperv)
+		callbackFuncs.Add(releaseCmd)
+		// callbackFuncs are invoked when errors occurs or term signals
+		// are received. Thus we need to defer releaseCmd for when
+		// Start() completes successfully
+		defer func() { _ = releaseCmd() }()
 	}
 
-	if releaseCmd != nil && releaseCmd() != nil { // some providers can return nil here (hyperv)
-		if err := releaseCmd(); err != nil {
-			// I think it is ok for a "light" error?
-			logrus.Error(err)
+	if mc.Capabilities.GetHasReadyUnit() {
+		if waitForReady == nil {
+			return errors.New("no valid wait function returned")
+		}
+		if err = waitForReady(); err != nil {
+			return err
+
 		}
 	}
 
@@ -709,7 +816,7 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 	if !connected {
 		msg := "machine did not transition into running state"
 		if sshError != nil {
-			return fmt.Errorf("%s: ssh error: %v", msg, sshError)
+			return fmt.Errorf("%s: ssh error: %w", msg, sshError)
 		}
 		return errors.New(msg)
 	}
@@ -720,21 +827,16 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 		return err
 	}
 
-	// now that the machine has transitioned into the running state, we don't need a goroutine listening for SIGINT or SIGTERM to handle state
-	signal.Stop(signalChan)
-	close(signalChan)
-	signalChanClosed = true
-
 	// this is a temporary solution to skip applying proxies for non-podman machines bc of a problem with bootc/macadam
 	// however this should be replaced by a specific IsBootc property
 	if mc.Capabilities.GetForwardSockets() {
-		if err := proxyenv.ApplyProxies(mc); err != nil {
+		if err = proxyenv.ApplyProxies(mc); err != nil {
 			return err
 		}
 	}
 
 	// mount the volumes to the VM
-	if err := mp.MountVolumesToVM(mc, opts.Quiet); err != nil {
+	if err = mp.MountVolumesToVM(mc, opts.Quiet); err != nil {
 		return err
 	}
 
@@ -919,7 +1021,7 @@ func Remove(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.R
 	}
 
 	if err := genericRm(); err != nil {
-		return fmt.Errorf("failed to remove machines files: %v", err)
+		return fmt.Errorf("failed to remove machines files: %w", err)
 	}
 	return nil
 }
@@ -1035,5 +1137,5 @@ func promptUpdateSystemConn() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.ToLower(answer)[0] == 'y', nil
+	return len(answer) > 0 && (answer[0] == 'y' || answer[0] == 'Y'), nil
 }
